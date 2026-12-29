@@ -8,6 +8,7 @@
 #define NOTOLIBRA_ENGINE_ENGINE_H_
 
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <string>
 #include <vector>
@@ -27,6 +28,10 @@ namespace notolibra {
 // `--notolibra-frame-source=capture` takes page frames from Viz's capturer
 // instead of the compositor's own output (MainDelegate::BasicStartupComplete).
 inline constexpr char kFrameSourceSwitch[] = "notolibra-frame-source";
+// Internal switch propagating the host app's bundle ID to child processes.
+inline constexpr char kBaseBundleIdSwitch[] = "notolibra-base-bundle-id";
+// Dev/test-only opt-in to allow navigating to chrome:// debug URLs.
+inline constexpr char kAllowDebugUrlsSwitch[] = "notolibra-allow-debug-urls";
 
 class BrowserContext;
 class MainDelegate;
@@ -43,7 +48,15 @@ struct Engine {
   std::unique_ptr<MainDelegate> main_delegate;
   std::unique_ptr<content::ContentMainRunner> content_runner;
   base::FilePath user_data_dir;
+  // Saved per-origin permission decisions read during ne_app_init(), before
+  // Chromium disallows blocking I/O on the UI thread.
+  std::string initial_permissions_json;
   std::string keychain_service;
+  std::string keychain_account;
+  // Additional persistent named profiles (besides "Default") and isolated
+  // off-the-record profiles opened via ne_profile_open().
+  std::map<std::string, std::unique_ptr<BrowserContext>> extra_profiles;
+  std::vector<std::unique_ptr<BrowserContext>> otr_profiles;
   // Where PDFs that main frames open are saved (ne_app_config.pdf_directory);
   // empty: PDFs download (pdf.h).
   base::FilePath pdf_directory;
@@ -65,6 +78,7 @@ struct Engine {
   ne_request_id next_request_id = 1;
   struct Pending {
     raw_ptr<Tab> tab;
+    ne_ui_request_kind kind;
     UiResponseCallback callback;
   };
   base::flat_map<ne_request_id, Pending> pending_requests;
@@ -83,9 +97,10 @@ struct Engine {
   bool IsPending(ne_request_id id) const {
     return pending_requests.contains(id);
   }
-  // Cancels a tab's pending requests (navigation, close): tells the app and
-  // declines them.
+  // Cancels a tab's pending requests (tab close): tells the app and declines them.
   void CancelRequestsFor(Tab* tab);
+  // Cancels only a tab's pending JavaScript dialogs (CancelDialogs).
+  void CancelJsDialogsFor(Tab* tab);
 };
 
 // The single engine, created by ne_app_init(); null before that.
@@ -106,6 +121,8 @@ struct ne_app {
 
 struct ne_profile {
   raw_ptr<notolibra::BrowserContext> context;
+  bool owns_otr = false;
+  bool owned_handle = false;
 };
 
 struct ne_window {

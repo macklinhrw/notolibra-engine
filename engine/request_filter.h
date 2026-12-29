@@ -20,7 +20,15 @@
 #include "ne_engine.h"
 #include "services/network/public/cpp/url_loader_factory_builder.h"
 
+class GURL;
+namespace content {
+class NavigationThrottleRegistry;
+}
+
 namespace notolibra {
+
+void InstallDocumentFilter(content::NavigationThrottleRegistry& registry);
+bool BlockDocument(const GURL& url);
 
 // The app's filter, read on the IO thread.
 void SetRequestFilter(ne_request_filter_fn fn, void* user_data);

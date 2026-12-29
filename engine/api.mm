@@ -8,28 +8,36 @@
 
 #import <AppKit/AppKit.h>
 #include <objc/runtime.h>
+#include <sys/stat.h>
 
 #include <algorithm>
 #include <cstddef>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "base/apple/foundation_util.h"
 #include "base/check.h"
 #include "base/command_line.h"
+#include "base/compiler_specific.h"
+#include "base/containers/fixed_flat_set.h"
+#include "base/containers/span.h"
 #include "base/files/file_util.h"
 #include "base/functional/bind.h"
-#include "base/compiler_specific.h"
-#include "base/containers/span.h"
 #include "base/logging.h"
 #include "base/mac/scoped_sending_event.h"
 #include "base/message_loop/message_pump_apple.h"
+#include "base/numerics/checked_math.h"
+#include "base/observer_list.h"
 #include "base/run_loop.h"
+#include "base/strings/string_util.h"
 #include "base/strings/sys_string_conversions.h"
 #include "base/strings/utf_string_conversions.h"
 #include "base/task/single_thread_task_runner.h"
+#include "base/task/thread_pool.h"
 #include "content/public/app/content_main.h"
 #include "content/public/app/content_main_runner.h"
 #include "base/observer_list.h"
@@ -60,15 +68,21 @@ ne_profile* g_profile = nullptr;
 // array's stride), into ours: fields the caller's version lacks stay zero.
 template <typename T>
 std::vector<T> CopySizedArray(const T* items, size_t count) {
-  std::vector<T> out(count);
+  std::vector<T> out;
   if (!items || count == 0 || items->size < sizeof(size_t)) {
-    out.clear();
     return out;
   }
   const size_t stride = items->size;
+  base::CheckedNumeric<size_t> total_bytes = count;
+  total_bytes *= stride;
+  if (!total_bytes.IsValid()) {
+    return out;
+  }
+  out.resize(count);
   const auto* bytes = reinterpret_cast<const uint8_t*>(items);
   for (size_t i = 0; i < count; ++i) {
-    // SAFETY: the caller passes `count` structs of `stride` bytes each.
+    // SAFETY: the caller passes `count` structs of `stride` bytes each;
+    // total_bytes overflow was checked above.
     UNSAFE_BUFFERS(std::memcpy(&out[i], bytes + i * stride,
                                std::min(stride, sizeof(T))));
     out[i].size = sizeof(T);
@@ -78,6 +92,126 @@ std::vector<T> CopySizedArray(const T* items, size_t count) {
 
 std::string ToString(ne_string_view view) {
   return view.data ? std::string(view.data, view.length) : std::string();
+}
+
+bool HasEmbeddedNul(const std::string& value) {
+  return value.find('\0') != std::string::npos;
+}
+
+bool IsValidProfileName(const std::string& name) {
+  if (name.empty() || name.size() > 128 || name == "." || name == "..") {
+    return false;
+  }
+  if (HasEmbeddedNul(name) || name.find('/') != std::string::npos ||
+      name.find('\\') != std::string::npos ||
+      name.find("..") != std::string::npos) {
+    return false;
+  }
+  return true;
+}
+
+bool IsOtrProfileSentinel(const std::string& name) {
+  return name.empty() || name == ":memory:" || name == "__otr__";
+}
+
+// Strict allowlist for extra Chromium switches accepted via config->argv.
+// Security-disabling switches (--no-sandbox, --disable-web-security,
+// --allow-file-access-from-files, --ignore-certificate-errors,
+// --remote-debugging-port in official builds, --use-mock-keychain, etc.) are
+// rejected.
+bool IsAllowedExtraSwitch(std::string_view raw_arg,
+                          bool has_real_keychain_service) {
+  if (!base::StartsWith(raw_arg, "--")) {
+    return false;
+  }
+  const std::string_view body = raw_arg.substr(2);
+  const size_t eq = body.find('=');
+  const std::string name = base::ToLowerASCII(body.substr(0, eq));
+  const std::string_view value =
+      eq == std::string_view::npos ? std::string_view() : body.substr(eq + 1);
+  if (name.empty()) {
+    return false;
+  }
+
+  static constexpr auto kBlockedSwitches =
+      base::MakeFixedFlatSet<std::string_view>({
+          "allow-file-access-from-files",
+          "allow-running-insecure-content",
+          "disable-gpu-sandbox",
+          "disable-seccomp-filter-sandbox",
+          "disable-setuid-sandbox",
+          "disable-site-isolation-trials",
+          "disable-web-security",
+          "gpu-launcher",
+          "ignore-certificate-errors",
+          "ignore-certificate-errors-spki-list",
+          "js-flags",
+          "no-sandbox",
+          "no-zygote",
+          "remote-allow-origins",
+          "remote-debugging-pipe",
+          "renderer-cmd-prefix",
+          "unsafely-treat-insecure-origin-as-secure",
+          "use-mock-keychain",
+          "user-data-dir",
+          "utility-cmd-prefix",
+      });
+  if (kBlockedSwitches.contains(name)) {
+    return false;
+  }
+  if (has_real_keychain_service && name == "use-mock-keychain") {
+    return false;
+  }
+
+  static constexpr auto kAllowedSwitches =
+      base::MakeFixedFlatSet<std::string_view>({
+          "autoplay-policy",
+          "disable-audio-output",
+          "disable-features",
+          "enable-features",
+          "enable-logging",
+          "force-color-profile",
+          "force-device-scale-factor",
+          "lang",
+          "mute-audio",
+          "no-proxy-server",
+          "notolibra-frame-source",
+          "proxy-bypass-list",
+          "proxy-server",
+          "v",
+          "vmodule",
+      });
+  if (kAllowedSwitches.contains(name)) {
+    if (name == "disable-features") {
+      std::string lower_val = base::ToLowerASCII(value);
+      if (lower_val.find("siteperprocess") != std::string::npos ||
+          lower_val.find("isolateorigins") != std::string::npos ||
+          lower_val.find("strictoriginisolation") != std::string::npos) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+#if !defined(OFFICIAL_BUILD)
+  static constexpr auto kDevOnlySwitches =
+      base::MakeFixedFlatSet<std::string_view>({
+          "notolibra-allow-debug-urls",
+          "notolibra-external-protocol-dry-run",
+          "remote-debugging-port",
+          "use-fake-device-for-media-stream",
+          "use-fake-ui-for-media-stream",
+      });
+  if (kDevOnlySwitches.contains(name)) {
+    return true;
+  }
+#endif
+  return false;
+}
+
+bool IsJsDialogKind(ne_ui_request_kind kind) {
+  return kind == NE_UI_JS_ALERT || kind == NE_UI_JS_CONFIRM ||
+         kind == NE_UI_JS_PROMPT || kind == NE_UI_JS_BEFOREUNLOAD;
 }
 
 // plan.md §2.4 step 2: Chromium's macOS pump wants NSApp to implement
@@ -167,7 +301,7 @@ ne_request_id Engine::SendUiRequest(ne_ui_request& request,
                                     UiResponseCallback callback) {
   const ne_request_id id = next_request_id++;
   request.id = id;
-  pending_requests.emplace(id, Pending{tab, std::move(callback)});
+  pending_requests.emplace(id, Pending{tab, request.kind, std::move(callback)});
   if (has_ui_delegate && ui_delegate.on_request) {
     ui_delegate.on_request(ui_delegate.user_data, &request);
   } else {
@@ -211,6 +345,21 @@ void Engine::CancelRequestsFor(Tab* tab) {
   }
 }
 
+void Engine::CancelJsDialogsFor(Tab* tab) {
+  std::vector<ne_request_id> ids;
+  for (const auto& [id, pending] : pending_requests) {
+    if (pending.tab == tab && IsJsDialogKind(pending.kind)) {
+      ids.push_back(id);
+    }
+  }
+  for (ne_request_id id : ids) {
+    if (has_ui_delegate && ui_delegate.on_cancel) {
+      ui_delegate.on_cancel(ui_delegate.user_data, id);
+    }
+    Respond(id, nullptr);
+  }
+}
+
 }  // namespace notolibra
 
 using notolibra::Engine;
@@ -226,6 +375,14 @@ NE_EXPORT int32_t ne_api_version(void) {
 
 NE_EXPORT const char* ne_chromium_version(void) {
   return NE_CHROMIUM_VERSION;
+}
+
+NE_EXPORT int32_t ne_is_official_build(void) {
+#if defined(OFFICIAL_BUILD)
+  return 1;
+#else
+  return 0;
+#endif
 }
 
 NE_EXPORT ne_status ne_app_init(const ne_app_config* config,
@@ -244,47 +401,96 @@ NE_EXPORT ne_status ne_app_init(const ne_app_config* config,
   if (g_engine) {
     return NE_ERR_FAILED;
   }
-  notolibra::InstallCrAppProtocol();
-
-  g_engine = new Engine;
-  Engine& engine = *g_engine;
-  std::string user_data_dir = ToString(config->user_data_dir);
-  if (user_data_dir.empty()) {
+  if (config->argc < 0 || (config->argc > 0 && !config->argv)) {
     return NE_ERR_INVALID_ARGUMENT;
   }
-  engine.user_data_dir = base::FilePath(user_data_dir);
-  if (!base::CreateDirectory(engine.user_data_dir.Append("Default"))) {
-    return NE_ERR_FAILED;
+  std::string user_data_dir = ToString(config->user_data_dir);
+  if (user_data_dir.empty() || notolibra::HasEmbeddedNul(user_data_dir)) {
+    return NE_ERR_INVALID_ARGUMENT;
   }
-  engine.keychain_service = ToString(config->keychain_service);
+  std::string keychain_service = ToString(config->keychain_service);
+  if (notolibra::HasEmbeddedNul(keychain_service)) {
+    return NE_ERR_INVALID_ARGUMENT;
+  }
+  std::string keychain_account;
+  if (config->size >= offsetof(ne_app_config, keychain_account) +
+                          sizeof(config->keychain_account)) {
+    keychain_account = ToString(config->keychain_account);
+    if (notolibra::HasEmbeddedNul(keychain_account)) {
+      return NE_ERR_INVALID_ARGUMENT;
+    }
+  }
+  std::string pdf_directory;
   if (config->size >= offsetof(ne_app_config, pdf_directory) +
                           sizeof(config->pdf_directory)) {
-    const std::string pdf_directory = ToString(config->pdf_directory);
-    if (!pdf_directory.empty()) {
-      engine.pdf_directory = base::FilePath(pdf_directory);
+    pdf_directory = ToString(config->pdf_directory);
+    if (notolibra::HasEmbeddedNul(pdf_directory)) {
+      return NE_ERR_INVALID_ARGUMENT;
     }
+  }
+#if defined(OFFICIAL_BUILD)
+  // Official non-debug builds MUST configure a real macOS Keychain service
+  // and must never silently fall back to --use-mock-keychain.
+  if (keychain_service.empty()) {
+    LOG(ERROR) << "ne_app_init: keychain_service is required in official builds";
+    return NE_ERR_INVALID_ARGUMENT;
+  }
+#endif
+
+  auto owned_engine = std::make_unique<Engine>();
+  Engine& engine = *owned_engine;
+  engine.user_data_dir = base::FilePath(user_data_dir);
+  const base::FilePath default_profile_dir =
+      engine.user_data_dir.Append("Default");
+  if (!base::CreateDirectory(default_profile_dir)) {
+    return NE_ERR_FAILED;
+  }
+  chmod(engine.user_data_dir.value().c_str(), 0700);
+  chmod(default_profile_dir.value().c_str(), 0700);
+  base::ReadFileToString(default_profile_dir.Append("Permissions.json"),
+                         &engine.initial_permissions_json);
+  engine.keychain_service = std::move(keychain_service);
+  engine.keychain_account = std::move(keychain_account);
+  if (!pdf_directory.empty()) {
+    engine.pdf_directory = base::FilePath(pdf_directory);
   }
 
   // argv[0] is the host's executable. Child processes run in Chromium's
-  // macOS sandbox (helper_main.cc); a caller may still pass --no-sandbox.
-  // Cookies are encrypted with the key in the app's own keychain item
-  // (keychain_service); without one (verification runs) the keychain is a
-  // mock and nothing reaches the user's keychain.
+  // macOS sandbox (helper_main.cc). Extra switches from config->argv are
+  // filtered through a strict allowlist (blocking --no-sandbox,
+  // --disable-web-security, --ignore-certificate-errors, etc.).
   NSString* executable = NSProcessInfo.processInfo.arguments.firstObject;
   engine.argv_storage.push_back(base::SysNSStringToUTF8(executable));
   if (engine.keychain_service.empty()) {
+    LOG(WARNING) << "NotolibraEngine: keychain_service empty in non-official "
+                    "build; using --use-mock-keychain";
     engine.argv_storage.push_back("--use-mock-keychain");
   }
-  // SAFETY: the caller passes argc entries in argv.
-  auto extra_args = UNSAFE_BUFFERS(
-      base::span(config->argv, static_cast<size_t>(std::max(config->argc, 0))));
-  for (const char* arg : extra_args) {
-    engine.argv_storage.push_back(arg);
+  if (config->argc > 0 && config->argv) {
+    // SAFETY: caller passes argc entries in argv; non-null checked above.
+    auto extra_args = UNSAFE_BUFFERS(
+        base::span(config->argv, static_cast<size_t>(config->argc)));
+    for (const char* arg : extra_args) {
+      if (!arg) {
+        continue;
+      }
+      std::string_view arg_sv(arg);
+      if (notolibra::IsAllowedExtraSwitch(arg_sv,
+                                          !engine.keychain_service.empty())) {
+        engine.argv_storage.emplace_back(arg_sv);
+      } else {
+        LOG(WARNING) << "NotolibraEngine: rejected disallowed argv switch: "
+                     << arg_sv;
+      }
+    }
   }
   for (const std::string& arg : engine.argv_storage) {
     engine.argv.push_back(arg.c_str());
   }
   engine.argv.push_back(nullptr);
+
+  notolibra::InstallCrAppProtocol();
+  g_engine = owned_engine.release();
 
   engine.main_delegate = std::make_unique<notolibra::MainDelegate>();
   content::ContentMainParams params(engine.main_delegate.get());
@@ -296,11 +502,12 @@ NE_EXPORT ne_status ne_app_init(const ne_app_config* config,
       content::RunContentProcess(std::move(params), engine.content_runner.get());
   if (exit_code != 0) {
     LOG(ERROR) << "content startup failed: " << exit_code;
+    delete g_engine;
+    g_engine = nullptr;
     return NE_ERR_FAILED;
   }
-  // The app's own features run scripts in pages' main worlds (the gpui
-  // scrollbar's reports, Dark Reader's live updates), as CEF's
-  // ExecuteJavaScript allows.
+  // The app's own features run scripts in pages' main worlds (guarded against
+  // WebUI and restricted schemes in Tab::Eval / Tab::EvalInFrame).
   content::RenderFrameHost::AllowInjectingJavaScript();
   *out_app = new ne_app{g_engine};
   return NE_OK;
@@ -348,6 +555,10 @@ NE_EXPORT ne_terminate_reply ne_app_try_terminate(ne_app* app,
     ne_tab* handle = engine.tabs.back()->handle();
     delete handle;
   }
+  engine.otr_profiles.clear();
+  engine.extra_profiles.clear();
+  delete g_profile;
+  g_profile = nullptr;
   engine.main_delegate->ShutdownBrowser();
   engine.content_runner->Shutdown();
   engine.shut_down = true;
@@ -358,32 +569,147 @@ NE_EXPORT void ne_profile_open(ne_app* app,
                                ne_string_view relative_path,
                                ne_profile_open_fn done,
                                void* user_data) {
-  // Phase 0 has one profile, created at startup under user_data_dir/Default.
-  ne_status status = NE_OK;
-  if (!g_profile) {
-    notolibra::BrowserContext* context =
-        app && app->engine
-            ? app->engine->main_delegate->browser_client()->browser_context()
-            : nullptr;
-    if (context) {
-      g_profile = new ne_profile{context};
-    } else {
-      status = NE_ERR_NOT_INITIALIZED;
-    }
+  auto reply = [done, user_data](ne_status status, ne_profile* profile) {
+    base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
+        FROM_HERE, base::BindOnce(
+                       [](ne_profile_open_fn done, void* user_data,
+                          ne_status status, ne_profile* profile) {
+                         if (done) {
+                           done(user_data, status, profile);
+                         }
+                       },
+                       done, user_data, status, profile));
+  };
+  if (!app || !app->engine || app->engine->shut_down) {
+    reply(NE_ERR_NOT_INITIALIZED, nullptr);
+    return;
   }
-  ne_profile* profile = g_profile;
-  base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
-      FROM_HERE, base::BindOnce(
-                     [](ne_profile_open_fn done, void* user_data,
-                        ne_status status, ne_profile* profile) {
-                       if (done) {
-                         done(user_data, status, profile);
-                       }
-                     },
-                     done, user_data, status, profile));
+  Engine& engine = *app->engine;
+  notolibra::BrowserClient* client = engine.main_delegate->browser_client();
+  if (!client || !client->browser_context()) {
+    reply(NE_ERR_NOT_INITIALIZED, nullptr);
+    return;
+  }
+
+  const std::string rel = ToString(relative_path);
+  // Empty relative_path (or ":memory:" / "__otr__") opens a fresh, isolated
+  // off-the-record (in-memory) BrowserContext.
+  if (notolibra::IsOtrProfileSentinel(rel)) {
+    auto* handle = ne_profile_private(app);
+    reply(handle ? NE_OK : NE_ERR_FAILED, handle);
+    return;
+  }
+
+  if (!notolibra::IsValidProfileName(rel)) {
+    reply(NE_ERR_INVALID_ARGUMENT, nullptr);
+    return;
+  }
+
+  if (rel == "Default") {
+    if (!g_profile) {
+      g_profile = new ne_profile{client->browser_context(),
+                                 /*owns_otr=*/false, /*owned_handle=*/false};
+    }
+    reply(NE_OK, g_profile);
+    return;
+  }
+
+  if (auto it = engine.extra_profiles.find(rel);
+      it != engine.extra_profiles.end()) {
+    auto* handle = new ne_profile{it->second.get(), /*owns_otr=*/false,
+                                  /*owned_handle=*/true};
+    reply(NE_OK, handle);
+    return;
+  }
+
+  const base::FilePath profile_dir = engine.user_data_dir.AppendASCII(rel);
+  base::ThreadPool::PostTaskAndReplyWithResult(
+      FROM_HERE, {base::MayBlock(), base::TaskPriority::USER_VISIBLE},
+      base::BindOnce(
+          [](base::FilePath dir) -> std::pair<bool, std::string> {
+            if (!base::CreateDirectory(dir)) {
+              return {false, {}};
+            }
+            chmod(dir.value().c_str(), 0700);
+            std::string perms;
+            base::ReadFileToString(dir.Append("Permissions.json"), &perms);
+            return {true, std::move(perms)};
+          },
+          profile_dir),
+      base::BindOnce(
+          [](std::string rel, base::FilePath dir, ne_profile_open_fn done,
+             void* user_data, std::pair<bool, std::string> io_result) {
+            Engine* engine = notolibra::GetEngine();
+            if (!engine || engine->shut_down || !io_result.first) {
+              if (done) {
+                done(user_data,
+                     io_result.first ? NE_ERR_GONE : NE_ERR_FAILED, nullptr);
+              }
+              return;
+            }
+            auto it = engine->extra_profiles.find(rel);
+            if (it == engine->extra_profiles.end()) {
+              notolibra::BrowserClient* client =
+                  engine->main_delegate->browser_client();
+              auto ctx = std::make_unique<notolibra::BrowserContext>(
+                  dir, /*off_the_record=*/false,
+                  client->network_quality_tracker(), io_result.second);
+              it = engine->extra_profiles.emplace(rel, std::move(ctx)).first;
+            }
+            auto* handle = new ne_profile{it->second.get(), /*owns_otr=*/false,
+                                          /*owned_handle=*/true};
+            if (done) {
+              done(user_data, NE_OK, handle);
+            }
+          },
+          rel, profile_dir, done, user_data));
 }
 
-NE_EXPORT void ne_profile_close(ne_profile* profile) {}
+NE_EXPORT ne_profile* ne_profile_private(ne_app* app) {
+  if (!notolibra::OnMainThread() || !app || !app->engine ||
+      app->engine->shut_down) {
+    return nullptr;
+  }
+  Engine& engine = *app->engine;
+  auto* client = engine.main_delegate->browser_client();
+  if (!client || !client->browser_context()) {
+    return nullptr;
+  }
+  auto& ctx = engine.otr_profiles.emplace_back(
+      std::make_unique<notolibra::BrowserContext>(
+          engine.user_data_dir, /*off_the_record=*/true,
+          client->network_quality_tracker()));
+  return new ne_profile{ctx.get(), /*owns_otr=*/true, /*owned_handle=*/true};
+}
+
+NE_EXPORT void ne_profile_close(ne_profile* profile) {
+  if (!profile) {
+    return;
+  }
+  Engine* engine = notolibra::GetEngine();
+  if (profile->owns_otr && engine && profile->context) {
+    // Close any remaining tabs bound to this OTR profile before destroying it.
+    std::vector<ne_tab*> to_close;
+    for (notolibra::Tab* tab : engine->tabs) {
+      if (tab->web_contents() &&
+          tab->web_contents()->GetBrowserContext() == profile->context.get()) {
+        to_close.push_back(tab->handle());
+      }
+    }
+    for (ne_tab* tab : to_close) {
+      delete tab;
+    }
+    notolibra::BrowserContext* target = profile->context.get();
+    profile->context = nullptr;
+    std::erase_if(engine->otr_profiles,
+                  [target](const std::unique_ptr<notolibra::BrowserContext>& p) {
+                    return p.get() == target;
+                  });
+  }
+  if (profile->owned_handle) {
+    delete profile;
+  }
+}
 
 NE_EXPORT ne_status ne_window_create(ne_profile* profile,
                                      void* native_window,
@@ -551,6 +877,25 @@ NE_EXPORT void ne_tab_release_frame(ne_tab* tab, uint64_t frame_id) {
   }
 }
 
+NE_EXPORT void ne_tab_set_capture(ne_tab* tab, bool enabled) {
+  if (tab) {
+    tab->impl->SetCapture(enabled);
+  }
+}
+
+NE_EXPORT void ne_tab_snapshot(ne_tab* tab,
+                               int32_t step,
+                               ne_snapshot_fn done,
+                               void* user_data) {
+  if (!tab) {
+    if (done) {
+      done(user_data, NE_ERR_INVALID_ARGUMENT, nullptr, 0, 0, 1.0);
+    }
+    return;
+  }
+  tab->impl->Snapshot(step, done, user_data);
+}
+
 NE_EXPORT void ne_tab_send_input(ne_tab* tab, const ne_input_event* event) {
   // An older caller's shorter struct: the fields it lacks stay zero.
   constexpr size_t kPhase0Size = offsetof(ne_input_event, momentum_phase);
@@ -622,6 +967,9 @@ NE_EXPORT void ne_app_set_ui_delegate(ne_app* app,
   if (!app || !app->engine) {
     return;
   }
+  if (delegate && delegate->size < sizeof(size_t)) {
+    return;
+  }
   Engine& engine = *app->engine;
   engine.ui_delegate = {};
   engine.has_ui_delegate = delegate != nullptr;
@@ -636,9 +984,25 @@ NE_EXPORT void ne_app_set_ui_delegate(ne_app* app,
 NE_EXPORT void ne_ui_respond(ne_app* app,
                              ne_request_id id,
                              const ne_ui_response* response) {
-  if (app && app->engine) {
-    app->engine->Respond(id, response);
+  if (!app || !app->engine) {
+    return;
   }
+  if (!response) {
+    app->engine->Respond(id, nullptr);
+    return;
+  }
+  if (response->size < offsetof(ne_ui_response, remember)) {
+    app->engine->Respond(id, nullptr);
+    return;
+  }
+  ne_ui_response copy = {};
+  // SAFETY: the caller's struct starts with its own size; copy at most that
+  // many bytes into a zero-initialized local struct so omitted trailing fields
+  // stay zero.
+  UNSAFE_BUFFERS(std::memcpy(&copy, response,
+                             std::min(response->size, sizeof(copy))));
+  copy.size = sizeof(copy);
+  app->engine->Respond(id, &copy);
 }
 
 NE_EXPORT uint64_t ne_tab_id(ne_tab* tab) {
@@ -661,8 +1025,23 @@ NE_EXPORT void ne_app_set_document_start(ne_app* app,
 }
 
 NE_EXPORT void ne_download_cancel(ne_app* app, uint64_t download_id) {
-  if (g_profile && g_profile->context) {
-    g_profile->context->CancelDownload(static_cast<uint32_t>(download_id));
+  if (!app || !app->engine || app->engine->shut_down ||
+      download_id > std::numeric_limits<uint32_t>::max()) {
+    return;
+  }
+  const uint32_t id = static_cast<uint32_t>(download_id);
+  Engine& engine = *app->engine;
+  if (notolibra::BrowserClient* client =
+          engine.main_delegate->browser_client()) {
+    if (notolibra::BrowserContext* ctx = client->browser_context()) {
+      ctx->CancelDownload(id);
+    }
+  }
+  for (auto& [name, ctx] : engine.extra_profiles) {
+    ctx->CancelDownload(id);
+  }
+  for (auto& ctx : engine.otr_profiles) {
+    ctx->CancelDownload(id);
   }
 }
 
@@ -738,6 +1117,20 @@ NE_EXPORT void ne_profile_import_local_storage(ne_profile* profile,
   std::vector<ne_storage_origin> copy = notolibra::CopySizedArray(origins, count);
   notolibra::ImportLocalStorage(profile->context, copy.data(), copy.size(),
                                 overwrite, done, user_data);
+}
+
+NE_EXPORT void ne_profile_clear_site_data(ne_profile* profile,
+                                          const ne_string_view* origins,
+                                          size_t count,
+                                          ne_clear_data_fn done,
+                                          void* user_data) {
+  if (!profile || !profile->context || (count && !origins)) {
+    if (done) {
+      done(user_data, NE_ERR_INVALID_ARGUMENT, 0);
+    }
+    return;
+  }
+  notolibra::ClearSiteData(profile->context, origins, count, done, user_data);
 }
 
 // The helper app's entry point (helper_main.cc): every child process.

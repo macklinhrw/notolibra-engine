@@ -50,6 +50,11 @@ if (( free_gib < 60 )); then
   echo "error: ${free_gib} GiB free; AGENTS.md's floor is 50 GiB"; exit 1
 fi
 
+if [[ $config == official ]]; then
+  python3 "$ENGINE/scripts/check-security.py" || exit 1
+  python3 "$ENGINE/scripts/check-chromium-updates.py" --max-age-days 0 || exit 1
+fi
+
 mkdir -p $out/logs
 
 # Without full Xcode, build against the Command Line Tools (scripts/clt-xcode,

@@ -40,6 +40,8 @@ class DownloadDelegate : public content::DownloadManagerDelegate,
   bool ShouldOpenDownload(
       download::DownloadItem* item,
       content::DownloadOpenDelayedCallback callback) override;
+  download::QuarantineConnectionCallback GetQuarantineConnectionCallback()
+      override;
 
   // download::DownloadItem::Observer:
   void OnDownloadUpdated(download::DownloadItem* item) override;
@@ -51,7 +53,6 @@ class DownloadDelegate : public content::DownloadManagerDelegate,
                 const base::FilePath& target);
 
   raw_ptr<content::BrowserContext> context_;
-  uint32_t next_id_ = download::DownloadItem::kInvalidId + 1;
   std::set<raw_ptr<download::DownloadItem>> observed_;
   base::WeakPtrFactory<DownloadDelegate> weak_factory_{this};
 };

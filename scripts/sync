@@ -25,13 +25,21 @@ fi
 # Keep Chromium's own git status clean of our directory.
 grep -qx '/notolibra' "$SRC/.git/info/exclude" 2>/dev/null || echo '/notolibra' >> "$SRC/.git/info/exclude"
 
+# A full commit ID lets gclient use shallow fetches even on a branch change.
+# Resolve it before removing the local series so a network failure is harmless.
+tag="refs/tags/$VERSION"
+git -C "$SRC" rev-parse --verify --quiet "$tag^{commit}" >/dev/null ||
+  git -C "$SRC" fetch --depth=1 --no-tags origin "$tag:$tag"
+revision=$(git -C "$SRC" rev-parse --verify "$tag^{commit}")
+
 echo "== unapplying patches"
 python3 "$ENGINE/scripts/patches.py" unapply
 
 echo "== syncing to $VERSION"
 cd "$CHECKOUT"
-gclient sync --no-history -r "src@refs/tags/$VERSION" "$@"
+gclient sync --no-history -r "src@$revision" "$@"
 
 echo "== applying patches"
 python3 "$ENGINE/scripts/patches.py" apply --keep-going
 python3 "$ENGINE/scripts/patches.py" check
+python3 "$ENGINE/scripts/check-security.py"

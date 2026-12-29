@@ -24,8 +24,10 @@ void RendererClient::RenderThreadStarted() {
   info.security_origin =
       blink::WebSecurityOrigin::Create(blink::WebURL(GURL("data:,")));
   // Non-empty: an empty WebString is null, which clears the policy.
+  // Disallow eval/inline script execution inside NE_WORLD_APP while still
+  // bypassing page-enforced Trusted Types for ExecuteJavaScriptInIsolatedWorld.
   info.content_security_policy = blink::WebString::FromUtf8(
-      "default-src * data: blob: 'unsafe-inline' 'unsafe-eval'");
+      "script-src 'none'; object-src 'none'; default-src 'self' data: blob:");
   info.human_readable_name = blink::WebString::FromUtf8("Notolibra");
   blink::SetIsolatedWorldInfo(content::ISOLATED_WORLD_ID_CONTENT_END, info);
 }

@@ -32,11 +32,14 @@ mojom("mojom") {
 source_set("engine_sources") {
   sources = [
     "api.mm",
+    "crlset.cc",
     "browser_client.cc",
     "browser_client.h",
     "browser_context.cc",
     "browser_context.h",
     "engine.h",
+    "external_protocol.h",
+    "external_protocol.mm",
     "languages.h",
     "languages.mm",
     "main_delegate.h",
@@ -52,10 +55,14 @@ source_set("engine_sources") {
     "pdf.h",
     "profile_import.cc",
     "profile_import.h",
+    "quarantine_mac.h",
+    "quarantine_mac.mm",
     "request_filter.cc",
     "request_filter.h",
     "system_drag.h",
     "system_drag.mm",
+    "renderer/chrome_bindings.cc",
+    "renderer/chrome_bindings.h",
     "renderer/frame_agent.cc",
     "renderer/frame_agent.h",
     "renderer/renderer_client.cc",
@@ -72,10 +79,16 @@ source_set("engine_sources") {
     # RenderWidgetHostViewMac, for the view bridge (patches/embedder-ns-view).
     "//content/browser:for_content_tests",
     ":mojom",
+    "//components/certificate_transparency",
+    "//components/crx_file",
+    "//third_party/zlib/google:zip",
     "//components/download/public/common:public",
+    "//components/services/quarantine",
     "//components/services/storage/public/mojom",
+    "//crypto",
     "//mojo/public/cpp/bindings",
     "//mojo/public/cpp/system",
+    "//services/cert_verifier/public/mojom",
     "//services/network/public/mojom",
     "//third_party/blink/public:blink",
     "//components/client_hints/browser:in_memory",
@@ -93,7 +106,9 @@ source_set("engine_sources") {
     "//content/public/browser",
     "//content/public/common",
     "//content/public/renderer",
+    "//media",
     "//media/capture/mojom:video_capture",
+    "//media/mojo/mojom",
     "//services/network/public/mojom",
     "//services/viz/privileged/mojom",
     "//third_party/blink/public/common",
@@ -104,9 +119,13 @@ source_set("engine_sources") {
     "//ui/gfx/range",
     "//ui/latency",
     "//url",
+    "//v8",
   ]
   frameworks = [
+    "AVFoundation.framework",
     "AppKit.framework",
+    "ApplicationServices.framework",
+    "Foundation.framework",
     "IOSurface.framework",
   ]
 }
@@ -187,15 +206,15 @@ bundle_data("framework_resources") {
 }
 
 bundle_data("framework_libraries") {
-  sources = [
-    "$root_out_dir/vk_intermediates/libvk_swiftshader.dylib",
-    "$root_out_dir/vk_intermediates/vk_swiftshader_icd.json",
-    "$root_out_dir/vulkan_intermediates/libvulkan.dylib",
-  ]
-  public_deps = [
-    "//ui/gl:swiftshader_vk_library_copy",
-    "//ui/gl:vulkan_loader_library_copy",
-  ]
+  sources = [ "$root_out_dir/vulkan_intermediates/libvulkan.dylib" ]
+  public_deps = [ "//ui/gl:vulkan_loader_library_copy" ]
+  if (enable_swiftshader) {
+    sources += [
+      "$root_out_dir/vk_intermediates/libvk_swiftshader.dylib",
+      "$root_out_dir/vk_intermediates/vk_swiftshader_icd.json",
+    ]
+    public_deps += [ "//ui/gl:swiftshader_vk_library_copy" ]
+  }
   if (!use_static_angle) {
     sources += [
       "$root_out_dir/egl_intermediates/libEGL.dylib",
@@ -257,6 +276,8 @@ mac_app_bundle("helper_app") {
   ]
   # NotolibraEngine.framework/Versions/A/Helpers/<helper>.app/Contents/MacOS:
   # seven levels up is the folder holding the framework and the shared
-  # libraries (a component build's base and sandbox libraries).
-  ldflags = [ "-Wl,-rpath,@executable_path/../../../../../../.." ]
+  # libraries (only needed in component builds where base/sandbox are dylibs).
+  if (is_component_build) {
+    ldflags = [ "-Wl,-rpath,@executable_path/../../../../../../.." ]
+  }
 }

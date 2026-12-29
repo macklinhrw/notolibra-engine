@@ -7,6 +7,7 @@
 #include <cstring>
 #include <map>
 #include <optional>
+#include <set>
 #include <string>
 #include <tuple>
 #include <utility>
@@ -20,6 +21,7 @@
 #include "base/logging.h"
 #include "base/memory/raw_ptr.h"
 #include "base/memory/ref_counted.h"
+#include "base/memory/weak_ptr.h"
 #include "base/strings/string_util.h"
 #include "base/task/single_thread_task_runner.h"
 #include "base/time/time.h"
@@ -30,12 +32,14 @@
 #include "content/public/browser/storage_partition.h"
 #include "mojo/public/cpp/bindings/pending_remote.h"
 #include "mojo/public/cpp/bindings/remote.h"
+#include "net/base/registry_controlled_domains/registry_controlled_domain.h"
 #include "net/base/schemeful_site.h"
 #include "net/cookies/canonical_cookie.h"
 #include "net/cookies/cookie_access_result.h"
 #include "net/cookies/cookie_constants.h"
 #include "net/cookies/cookie_options.h"
 #include "net/cookies/cookie_partition_key.h"
+#include "notolibra/engine/browser_context.h"
 #include "services/network/public/mojom/cookie_manager.mojom.h"
 #include "third_party/blink/public/common/storage_key/storage_key.h"
 #include "third_party/blink/public/mojom/dom_storage/storage_area.mojom.h"
@@ -216,12 +220,12 @@ bool SameCookie(const net::CanonicalCookie& here,
 
 class CookieImport : public base::RefCounted<CookieImport> {
  public:
-  CookieImport(content::BrowserContext* context,
+  CookieImport(BrowserContext* context,
                ne_cookie_import_fn done,
                void* user_data)
-      : done_(done), user_data_(user_data) {
-    manager_ = context->GetDefaultStoragePartition()
-                   ->GetCookieManagerForBrowserProcess();
+      : context_(context ? context->GetWeakPtr() : nullptr),
+        done_(done),
+        user_data_(user_data) {
     result_.size = sizeof(result_);
   }
 
@@ -250,11 +254,12 @@ class CookieImport : public base::RefCounted<CookieImport> {
         cookies_.push_back(std::move(*cookie));
       }
     }
-    if (!manager_) {
-      Finish(NE_ERR_FAILED);
+    network::mojom::CookieManager* manager = GetManager();
+    if (!manager) {
+      Finish(NE_ERR_GONE);
       return;
     }
-    manager_->GetAllCookies(
+    manager->GetAllCookies(
         base::BindOnce(&CookieImport::OnExisting, base::WrapRefCounted(this)));
   }
 
@@ -262,7 +267,21 @@ class CookieImport : public base::RefCounted<CookieImport> {
   friend class base::RefCounted<CookieImport>;
   ~CookieImport() = default;
 
+  network::mojom::CookieManager* GetManager() const {
+    if (!context_) {
+      return nullptr;
+    }
+    content::StoragePartition* partition =
+        context_->GetDefaultStoragePartition();
+    return partition ? partition->GetCookieManagerForBrowserProcess() : nullptr;
+  }
+
   void OnExisting(const std::vector<net::CanonicalCookie>& existing) {
+    network::mojom::CookieManager* manager = GetManager();
+    if (!manager) {
+      Finish(NE_ERR_GONE);
+      return;
+    }
     std::map<CookieKey, const net::CanonicalCookie*> here;
     for (const net::CanonicalCookie& cookie : existing) {
       here.emplace(KeyOf(cookie), &cookie);
@@ -292,7 +311,7 @@ class CookieImport : public base::RefCounted<CookieImport> {
         net::CookieOptions::SameSiteCookieContext::MakeInclusiveForSet());
     options.set_do_not_update_access_time();
     for (const auto& [imported, replaces] : to_set) {
-      manager_->SetCanonicalCookie(
+      manager->SetCanonicalCookie(
           imported->cookie, imported->source_url, options,
           base::BindOnce(&CookieImport::OnSet, base::WrapRefCounted(this),
                          replaces, barrier));
@@ -313,7 +332,12 @@ class CookieImport : public base::RefCounted<CookieImport> {
   }
 
   void Flush() {
-    manager_->FlushCookieStore(base::BindOnce(
+    network::mojom::CookieManager* manager = GetManager();
+    if (!manager) {
+      Finish(NE_ERR_GONE);
+      return;
+    }
+    manager->FlushCookieStore(base::BindOnce(
         &CookieImport::Finish, base::WrapRefCounted(this), NE_OK));
   }
 
@@ -329,7 +353,7 @@ class CookieImport : public base::RefCounted<CookieImport> {
     }
   }
 
-  raw_ptr<network::mojom::CookieManager> manager_ = nullptr;
+  base::WeakPtr<BrowserContext> context_;
   std::vector<ImportedCookie> cookies_;
   ne_cookie_import_result result_ = {};
   ne_cookie_import_fn done_;
@@ -370,12 +394,14 @@ Bytes EncodeDomString(ne_utf16_view text) {
 
 class StorageImport : public base::RefCounted<StorageImport> {
  public:
-  StorageImport(content::BrowserContext* context,
+  StorageImport(BrowserContext* context,
                 bool overwrite,
                 ne_storage_import_fn done,
                 void* user_data)
-      : overwrite_(overwrite), done_(done), user_data_(user_data) {
-    control_ = context->GetDefaultStoragePartition()->GetLocalStorageControl();
+      : context_(context ? context->GetWeakPtr() : nullptr),
+        overwrite_(overwrite),
+        done_(done),
+        user_data_(user_data) {
     result_.size = sizeof(result_);
   }
 
@@ -384,7 +410,8 @@ class StorageImport : public base::RefCounted<StorageImport> {
       const ne_storage_origin& in = UNSAFE_BUFFERS(origins[i]);
       GURL url(ToString(in.origin));
       url::Origin origin = url::Origin::Create(url);
-      if (!url.is_valid() || origin.opaque() || !url.SchemeIsHTTPOrHTTPS()) {
+      if (!url.is_valid() || origin.opaque() || !url.SchemeIsHTTPOrHTTPS() ||
+          (in.item_count > 0 && !in.items)) {
         ++result_.invalid_origins;
         continue;
       }
@@ -397,8 +424,8 @@ class StorageImport : public base::RefCounted<StorageImport> {
       }
       origins_.push_back(std::move(entry));
     }
-    if (!control_) {
-      Finish(NE_ERR_FAILED);
+    if (!GetControl()) {
+      Finish(NE_ERR_GONE);
       return;
     }
     Next();
@@ -407,6 +434,15 @@ class StorageImport : public base::RefCounted<StorageImport> {
  private:
   friend class base::RefCounted<StorageImport>;
   ~StorageImport() = default;
+
+  storage::mojom::LocalStorageControl* GetControl() const {
+    if (!context_) {
+      return nullptr;
+    }
+    content::StoragePartition* partition =
+        context_->GetDefaultStoragePartition();
+    return partition ? partition->GetLocalStorageControl() : nullptr;
+  }
 
   struct Origin {
     blink::StorageKey key;
@@ -417,11 +453,16 @@ class StorageImport : public base::RefCounted<StorageImport> {
   // One origin at a time, so the storage service loads one area at a time.
   void Next() {
     area_.reset();
+    storage::mojom::LocalStorageControl* control = GetControl();
+    if (!control) {
+      Finish(NE_ERR_GONE);
+      return;
+    }
     if (next_ >= origins_.size()) {
       // Flush has no reply; GetUsage runs on the same database sequence
       // after the commits Flush scheduled.
-      control_->Flush();
-      control_->GetUsage(base::BindOnce(
+      control->Flush();
+      control->GetUsage(base::BindOnce(
           [](scoped_refptr<StorageImport> self,
              std::vector<storage::mojom::StorageUsageInfoPtr>) {
             self->Finish(NE_OK);
@@ -430,13 +471,17 @@ class StorageImport : public base::RefCounted<StorageImport> {
       return;
     }
     const Origin& origin = origins_[next_];
-    control_->BindStorageArea(origin.key, area_.BindNewPipeAndPassReceiver());
+    control->BindStorageArea(origin.key, area_.BindNewPipeAndPassReceiver());
     area_->GetAll(
         mojo::NullRemote(),
         base::BindOnce(&StorageImport::OnExisting, base::WrapRefCounted(this)));
   }
 
   void OnExisting(std::vector<blink::mojom::KeyValuePtr> existing) {
+    if (!context_) {
+      Finish(NE_ERR_GONE);
+      return;
+    }
     const Origin& origin = origins_[next_];
     std::map<Bytes, Bytes> here;
     for (auto& entry : existing) {
@@ -502,8 +547,8 @@ class StorageImport : public base::RefCounted<StorageImport> {
     }
   }
 
+  base::WeakPtr<BrowserContext> context_;
   bool overwrite_;
-  raw_ptr<storage::mojom::LocalStorageControl> control_ = nullptr;
   std::vector<Origin> origins_;
   size_t next_ = 0;
   mojo::Remote<blink::mojom::StorageArea> area_;
@@ -512,9 +557,128 @@ class StorageImport : public base::RefCounted<StorageImport> {
   raw_ptr<void> user_data_;
 };
 
+// ---------------------------------------------------------------------------
+// Clearing site cookies and storage
+
+class SiteDataClear : public base::RefCounted<SiteDataClear> {
+ public:
+  SiteDataClear(BrowserContext* context,
+                ne_clear_data_fn done,
+                void* user_data)
+      : context_(context ? context->GetWeakPtr() : nullptr),
+        done_(done),
+        user_data_(user_data) {}
+
+  void Start(const ne_string_view* origins, size_t count) {
+    content::StoragePartition* partition = GetPartition();
+    if (!partition) {
+      Finish(NE_ERR_GONE);
+      return;
+    }
+    std::set<std::string> domains;
+    std::set<GURL> unique_origins;
+    for (size_t i = 0; i < count; ++i) {
+      std::string text = ToString(UNSAFE_BUFFERS(origins[i]));
+      GURL url(text);
+      if (!url.is_valid() || !url.SchemeIsHTTPOrHTTPS()) {
+        continue;
+      }
+      std::string host = base::ToLowerASCII(url.GetHost());
+      if (host.empty()) {
+        continue;
+      }
+      domains.insert(host);
+      std::string registrable =
+          net::registry_controlled_domains::GetDomainAndRegistry(
+              host,
+              net::registry_controlled_domains::INCLUDE_PRIVATE_REGISTRIES);
+      if (!registrable.empty()) {
+        domains.insert(registrable);
+      }
+      unique_origins.insert(url::Origin::Create(url).GetURL());
+    }
+    if (domains.empty()) {
+      Finish(NE_OK);
+      return;
+    }
+    storage_origins_.assign(unique_origins.begin(), unique_origins.end());
+    domains_.assign(domains.begin(), domains.end());
+
+    // 1 step for cookies + 1 step per origin for site storage.
+    base::RepeatingClosure barrier = base::BarrierClosure(
+        1 + storage_origins_.size(),
+        base::BindOnce(&SiteDataClear::FlushCookies,
+                       base::WrapRefCounted(this)));
+
+    network::mojom::CookieManager* manager =
+        partition->GetCookieManagerForBrowserProcess();
+    if (manager) {
+      auto filter = network::mojom::CookieDeletionFilter::New();
+      filter->including_domains = domains_;
+      manager->DeleteCookies(
+          std::move(filter),
+          base::BindOnce(&SiteDataClear::OnCookiesDeleted,
+                         base::WrapRefCounted(this), barrier));
+    } else {
+      barrier.Run();
+    }
+
+    constexpr uint32_t kStorageMask =
+        content::StoragePartition::REMOVE_DATA_MASK_LOCAL_STORAGE |
+        content::StoragePartition::REMOVE_DATA_MASK_INDEXEDDB |
+        content::StoragePartition::REMOVE_DATA_MASK_CACHE_STORAGE |
+        content::StoragePartition::REMOVE_DATA_MASK_SERVICE_WORKERS |
+        content::StoragePartition::REMOVE_DATA_MASK_FILE_SYSTEMS;
+    for (const GURL& origin : storage_origins_) {
+      partition->ClearDataForOrigin(kStorageMask, origin, barrier);
+    }
+  }
+
+ private:
+  friend class base::RefCounted<SiteDataClear>;
+  ~SiteDataClear() = default;
+
+  content::StoragePartition* GetPartition() const {
+    return context_ ? context_->GetDefaultStoragePartition() : nullptr;
+  }
+
+  void OnCookiesDeleted(base::RepeatingClosure barrier, uint32_t deleted) {
+    cookies_deleted_ = deleted;
+    barrier.Run();
+  }
+
+  void FlushCookies() {
+    content::StoragePartition* partition = GetPartition();
+    network::mojom::CookieManager* manager =
+        partition ? partition->GetCookieManagerForBrowserProcess() : nullptr;
+    if (!manager) {
+      Finish(context_ ? NE_OK : NE_ERR_GONE);
+      return;
+    }
+    manager->FlushCookieStore(base::BindOnce(
+        &SiteDataClear::Finish, base::WrapRefCounted(this), NE_OK));
+  }
+
+  void Finish(ne_status status) {
+    LOG(INFO) << "NotolibraEngine: cleared site data for "
+              << storage_origins_.size() << " origins (" << cookies_deleted_
+              << " cookies deleted)";
+    if (done_) {
+      done_(user_data_, status, cookies_deleted_);
+    }
+  }
+
+  base::WeakPtr<BrowserContext> context_;
+  std::vector<std::string> domains_;
+  std::vector<GURL> storage_origins_;
+  uint64_t cookies_deleted_ = 0;
+  ne_clear_data_fn done_;
+  raw_ptr<void> user_data_;
+};
+
 }  // namespace
 
-void ImportCookies(content::BrowserContext* context,
+void ImportCookies(BrowserContext* context,
                    const ne_cookie* cookies,
                    size_t count,
                    ne_cookie_import_fn done,
@@ -523,7 +687,7 @@ void ImportCookies(content::BrowserContext* context,
   import->Start(cookies, count);
 }
 
-void ImportLocalStorage(content::BrowserContext* context,
+void ImportLocalStorage(BrowserContext* context,
                         const ne_storage_origin* origins,
                         size_t count,
                         bool overwrite,
@@ -532,6 +696,15 @@ void ImportLocalStorage(content::BrowserContext* context,
   auto import = base::MakeRefCounted<StorageImport>(context, overwrite, done,
                                                     user_data);
   import->Start(origins, count);
+}
+
+void ClearSiteData(BrowserContext* context,
+                   const ne_string_view* origins,
+                   size_t count,
+                   ne_clear_data_fn done,
+                   void* user_data) {
+  auto clear = base::MakeRefCounted<SiteDataClear>(context, done, user_data);
+  clear->Start(origins, count);
 }
 
 }  // namespace notolibra

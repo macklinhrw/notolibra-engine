@@ -12,6 +12,9 @@
 #include <utility>
 
 #include "base/files/file_path.h"
+#include "base/memory/scoped_refptr.h"
+#include "base/memory/weak_ptr.h"
+#include "base/task/sequenced_task_runner.h"
 #include "content/public/browser/browser_context.h"
 #include "content/public/browser/permission_controller_delegate.h"
 #include "content/public/browser/platform_notification_service.h"
@@ -28,12 +31,19 @@ class NetworkQualityTracker;
 
 namespace notolibra {
 
-// Permissions are the app's to decide: each request goes to it as a UI
-// request (NE_UI_PERMISSION). Answers the app asks to remember are kept per
-// (origin, permission) for this session.
+// Permissions match Chrome's desktop defaults: low-risk capabilities
+// (clipboard write, screen wake lock, pointer/keyboard lock, durable storage,
+// sensors, plain MIDI, background sync/fetch, storage access, DRM, payment
+// handler) are auto-granted without prompting, unsupported/disabled ones
+// (system wake lock, periodic background sync, automatic fullscreen) are
+// auto-denied, and privacy-sensitive capabilities (microphone, camera,
+// geolocation, notifications, clipboard read, etc.) ask the app through
+// NE_UI_PERMISSION. Remembered answers persist per (origin, permission) in
+// Permissions.json inside the profile directory.
 class PermissionManager : public content::PermissionControllerDelegate {
  public:
-  PermissionManager();
+  PermissionManager(const base::FilePath& storage_path,
+                    const std::string& initial_json);
   ~PermissionManager() override;
 
   // content::PermissionControllerDelegate:
@@ -66,11 +76,27 @@ class PermissionManager : public content::PermissionControllerDelegate {
                        const GURL& requesting_origin,
                        const GURL& embedding_origin) override;
 
- private:
-  content::PermissionStatus Lookup(blink::PermissionType type,
-                                   const url::Origin& origin) const;
+  // Remembered "Always allow <origin> to open <scheme> links" decisions,
+  // persisted alongside permissions in Permissions.json.
+  bool IsExternalProtocolAllowed(const url::Origin& origin,
+                                 const std::string& scheme) const;
+  void AllowExternalProtocol(const url::Origin& origin,
+                             const std::string& scheme);
 
-  std::map<std::pair<std::string, int>, content::PermissionStatus> decided_;
+ private:
+  static content::PermissionStatus DefaultStatus(blink::PermissionType type);
+  content::PermissionStatus Lookup(blink::PermissionType type,
+                                   const url::Origin& requesting_origin,
+                                   const url::Origin& embedding_origin) const;
+  void LoadFromJson(const std::string& json);
+  void Save() const;
+
+  base::FilePath storage_path_;
+  scoped_refptr<base::SequencedTaskRunner> io_task_runner_;
+  // Keyed on (requesting_origin, embedding_origin, permission_type).
+  std::map<std::tuple<std::string, std::string, int>, content::PermissionStatus>
+      decided_;
+  std::set<std::pair<std::string, std::string>> allowed_protocols_;
   base::WeakPtrFactory<PermissionManager> weak_factory_{this};
 };
 
@@ -168,8 +194,14 @@ class BrowserContext : public content::BrowserContext {
  public:
   // `network_quality_tracker` (the network hints) outlives the context.
   BrowserContext(const base::FilePath& path,
-                 network::NetworkQualityTracker* network_quality_tracker);
+                 bool off_the_record,
+                 network::NetworkQualityTracker* network_quality_tracker,
+                 const std::string& initial_permissions_json = {});
   ~BrowserContext() override;
+
+  base::WeakPtr<BrowserContext> GetWeakPtr() {
+    return weak_factory_.GetWeakPtr();
+  }
 
   // content::BrowserContext:
   std::unique_ptr<content::ZoomLevelDelegate> CreateZoomLevelDelegate(
@@ -198,8 +230,12 @@ class BrowserContext : public content::BrowserContext {
   // Stops the profile's downloads (ne_download_cancel).
   void CancelDownload(uint32_t id);
 
+  PermissionManager* permission_manager() { return permission_manager_.get(); }
+
  private:
   base::FilePath path_;
+  bool off_the_record_ = false;
+  std::string initial_permissions_json_;
   std::unique_ptr<PermissionManager> permission_manager_;
   std::unique_ptr<SslHostState> ssl_host_state_;
   std::unique_ptr<DownloadDelegate> download_delegate_;
@@ -207,6 +243,7 @@ class BrowserContext : public content::BrowserContext {
   // Sec-CH-UA and the other client hints, and the Accept-CH cache.
   std::unique_ptr<client_hints::InMemoryClientHintsControllerDelegate>
       client_hints_;
+  base::WeakPtrFactory<BrowserContext> weak_factory_{this};
 };
 
 }  // namespace notolibra

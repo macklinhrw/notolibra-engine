@@ -4,7 +4,7 @@
 
 use std::ffi::{c_char, c_void};
 
-pub const NE_API_VERSION: i32 = 1;
+pub const NE_API_VERSION: i32 = 3;
 pub const NE_OK: i32 = 0;
 
 #[repr(C)]
@@ -162,6 +162,7 @@ pub type ne_eval_fn = extern "C" fn(*mut c_void, i32, *const c_char);
 
 unsafe extern "C" {
     pub fn ne_api_version() -> i32;
+    pub fn ne_is_official_build() -> i32;
     pub fn ne_chromium_version() -> *const c_char;
     pub fn ne_app_init(config: *const ne_app_config, out: *mut *mut ne_app) -> i32;
     pub fn ne_app_attach_run_loop(app: *mut ne_app) -> i32;

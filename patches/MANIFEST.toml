@@ -1,0 +1,267 @@
+# Patch manifest for notolibra-engine.
+#
+# Every active patch in patches/series MUST appear here with an explicit
+# security tier (0 = sandbox/rpath/crypto/keychain, 1 = media/lifecycle/bridge,
+# 2 = rendering/audio/engine workarounds, 3 = build-tools/tests), rationale,
+# and verification target. Checked by scripts/check-security.py.
+
+[[patch]]
+id = "clt-angle-metal-shaders"
+path = "clt-build/third_party-angle-src-libANGLE-renderer-metal-metal_backend.gni.patch"
+repo = "third_party/angle"
+tier = 3
+reason = "Allow Command Line Tools dev builds without MetalToolchain via angle_metal_build_time_internal_shaders=false (inactive in Xcode/official builds)"
+test = "scripts/build --config dev --gen-only"
+expires_on = "2027-06-30"
+
+[[patch]]
+id = "ffmpeg-drop-h264-aac-build"
+path = "ffmpeg-no-h264-aac-decoders/third_party-ffmpeg-BUILD.gn.patch"
+repo = "third_party/ffmpeg"
+tier = 1
+reason = "Strip H.264 and AAC software decoder sources from LGPL libffmpeg while keeping parsers/demuxers"
+test = "test/media/run_media_check"
+
+[[patch]]
+id = "ffmpeg-drop-h264-aac-codec-list"
+path = "ffmpeg-no-h264-aac-decoders/third_party-ffmpeg-chromium-config-Chrome-mac-arm64-libavcodec-codec_list.c.patch"
+repo = "third_party/ffmpeg"
+tier = 1
+reason = "Remove stripped H.264/AAC software decoders from FFmpeg mac arm64 codec_list"
+test = "test/media/run_media_check"
+
+[[patch]]
+id = "ffmpeg-drop-h264-aac-config"
+path = "ffmpeg-no-h264-aac-decoders/third_party-ffmpeg-chromium-config-Chrome-mac-arm64-config_components.h.patch"
+repo = "third_party/ffmpeg"
+tier = 1
+reason = "Set CONFIG_H264_DECODER=0 and CONFIG_AAC_DECODER=0 in FFmpeg mac arm64 config"
+test = "test/media/run_media_check"
+
+[[patch]]
+id = "audiotoolbox-aac-decoder"
+path = "media-audiotoolbox-aac/media-filters-mac-audio_toolbox_audio_decoder.cc.patch"
+repo = "src"
+tier = 1
+reason = "Decode AAC-LC/HE-AAC via macOS AudioToolbox with strict ASBD bounds validation after SelectBestAacLayer (LBS-21)"
+test = "test/media/run_media_check"
+
+[[patch]]
+id = "audiotoolbox-aac-gpu-client"
+path = "media-audiotoolbox-aac/media-mojo-services-gpu_mojo_media_client_mac.cc.patch"
+repo = "src"
+tier = 1
+reason = "Advertise macOS AudioToolbox AAC decoding capability in GPU Mojo media client"
+test = "test/media/run_media_check"
+
+[[patch]]
+id = "audiotoolbox-aac-supported-types"
+path = "media-audiotoolbox-aac/media-base-supported_types.cc.patch"
+repo = "src"
+tier = 2
+reason = "Query supplemental GPU decoder cache for all AAC profiles on macOS"
+test = "test/media/run_media_check"
+
+[[patch]]
+id = "audiotoolbox-aac-unittest"
+path = "media-audiotoolbox-aac/media-filters-audio_decoder_unittest.cc.patch"
+repo = "src"
+tier = 3
+reason = "Update Chromium audio decoder unit tests for macOS AudioToolbox AAC"
+test = "media_unittests --gtest_filter=*AudioDecoderTest*"
+
+[[patch]]
+id = "audiotoolbox-aac-ffmpeg-common"
+path = "media-audiotoolbox-aac/media-ffmpeg-ffmpeg_common.cc.patch"
+repo = "src"
+tier = 2
+reason = "Handle demux-only AAC sample format when FFmpeg software AAC decoder is stripped"
+test = "test/media/run_media_check"
+
+[[patch]]
+id = "macos-attach-message-pump-h"
+path = "macos-attach-mode/base-message_loop-message_pump_apple.h.patch"
+repo = "src"
+tier = 1
+reason = "Expose Attach/Detach UI thread run-loop integration on macOS"
+test = "test/engine/run_smoke"
+
+[[patch]]
+id = "macos-attach-message-pump-mm"
+path = "macos-attach-mode/base-message_loop-message_pump_apple.mm.patch"
+repo = "src"
+tier = 1
+reason = "Implement MessagePumpNSApplication::Attach/Detach for host NSApp run loop"
+test = "test/engine/run_smoke"
+
+[[patch]]
+id = "macos-attach-thread-controller-h"
+path = "macos-attach-mode/base-task-sequence_manager-thread_controller.h.patch"
+repo = "src"
+tier = 1
+reason = "Declare AttachToMessagePump/DetachFromMessagePump on ThreadController for macOS"
+test = "test/engine/run_smoke"
+
+[[patch]]
+id = "macos-attach-thread-controller-impl-h"
+path = "macos-attach-mode/base-task-sequence_manager-thread_controller_with_message_pump_impl.h.patch"
+repo = "src"
+tier = 1
+reason = "Declare AttachToMessagePump/DetachFromMessagePump on ThreadControllerWithMessagePumpImpl for macOS"
+test = "test/engine/run_smoke"
+
+[[patch]]
+id = "macos-attach-thread-controller-impl-cc"
+path = "macos-attach-mode/base-task-sequence_manager-thread_controller_with_message_pump_impl.cc.patch"
+repo = "src"
+tier = 1
+reason = "Enable AttachToMessagePump and idle run-loop handling on macOS"
+test = "test/engine/run_smoke"
+
+[[patch]]
+id = "macos-attach-sequence-manager-h"
+path = "macos-attach-mode/base-task-sequence_manager-sequence_manager_impl.h.patch"
+repo = "src"
+tier = 1
+reason = "Declare AttachToMessagePump on SequenceManagerImpl for macOS"
+test = "test/engine/run_smoke"
+
+[[patch]]
+id = "macos-attach-sequence-manager-cc"
+path = "macos-attach-mode/base-task-sequence_manager-sequence_manager_impl.cc.patch"
+repo = "src"
+tier = 1
+reason = "Implement AttachToMessagePump and teardown DetachFromMessagePump on macOS"
+test = "test/engine/run_smoke"
+
+[[patch]]
+id = "embedder-run-loop-content-main-h"
+path = "embedder-run-loop/content-public-app-content_main.h.patch"
+repo = "src"
+tier = 1
+reason = "Add ContentMainParams::embedder_owns_run_loop opt-in flag"
+test = "test/engine/run_smoke"
+
+[[patch]]
+id = "embedder-run-loop-content-main-cc"
+path = "embedder-run-loop/content-app-content_main.cc.patch"
+repo = "src"
+tier = 1
+reason = "Avoid stack-UAF on autorelease_pool and skip ContentMainRunner::Shutdown when embedder owns run loop"
+test = "test/engine/run_smoke"
+
+[[patch]]
+id = "embedder-ns-view-rwhvm-h"
+path = "embedder-ns-view/content-browser-renderer_host-render_widget_host_view_mac.h.patch"
+repo = "src"
+tier = 1
+reason = "Declare RenderWidgetHostViewMac::SetEmbedderNSView for off-screen ViewBridge"
+test = "test/engine/run_smoke"
+
+[[patch]]
+id = "embedder-ns-view-rwhvm-mm"
+path = "embedder-ns-view/content-browser-renderer_host-render_widget_host_view_mac.mm.patch"
+repo = "src"
+tier = 1
+reason = "Attach embedder ViewBridge to RenderWidgetHostViewMac and notify Destroy() in ShutdownAndDisconnect() (LBS-13)"
+test = "test/engine/run_smoke"
+
+[[patch]]
+id = "embedder-ns-view-content-browser-gn"
+path = "embedder-ns-view/content-browser-BUILD.gn.patch"
+repo = "src"
+tier = 2
+reason = "Grant //notolibra/* visibility to //content/browser:for_content_tests for RenderWidgetHostViewMac"
+test = "scripts/build --config dev --gen-only"
+
+[[patch]]
+id = "embedder-keychain-os-crypt-gn"
+path = "embedder-keychain/components-os_crypt-common-BUILD.gn.patch"
+repo = "src"
+tier = 0
+reason = "Define ALLOW_RUNTIME_CONFIGURABLE_KEY_STORAGE so engine isolates its macOS Keychain Safe Storage item from Chrome"
+test = "test/engine/run_smoke"
+
+[[patch]]
+id = "embedder-sandbox-path-mac"
+path = "embedder-sandbox-path/content-browser-sandbox_parameters_mac.mm.patch"
+repo = "src"
+tier = 0
+reason = "Support framework outside MainBundle without widening Seatbelt BUNDLE_PATH or COMPONENT_PATH to '..' in release/component builds (LBS-03)"
+test = "test/engine/run_smoke"
+
+[[patch]]
+id = "nonbundled-ffmpeg-rpath-mac"
+path = "nonbundled-ffmpeg-rpath/build-config-mac-BUILD.gn.patch"
+repo = "src"
+tier = 0
+reason = "Provide @loader_path/. rpath for non-component host tools loading LGPL libffmpeg.dylib without emitting @loader_path/../../.. escape hatch (LBS-03)"
+test = "scripts/build --config release_test --gen-only"
+
+[[patch]]
+id = "embedder-compositor-frames-viz"
+path = "embedder-compositor-frames/components-viz-service-display_embedder-skia_output_device_buffer_queue.cc.patch"
+repo = "src"
+tier = 2
+reason = "Use 5 root IOSurface buffers on macOS when RemoteLayerAPI is disabled for capture verification"
+test = "test/engine/run_smoke"
+
+[[patch]]
+id = "blink-drop-shadow-interpolable-filter-h"
+path = "blink-drop-shadow-colour-spaces/third_party-blink-renderer-core-animation-interpolable_filter.h.patch"
+repo = "src"
+tier = 2
+reason = "Expose InterpolableFilter::Value() for color-space merging during drop-shadow animation"
+test = "test/engine/run_smoke"
+expires_on = "2027-06-30"
+
+[[patch]]
+id = "blink-drop-shadow-css-filter-list-cc"
+path = "blink-drop-shadow-colour-spaces/third_party-blink-renderer-core-animation-css_filter_list_interpolation_type.cc.patch"
+repo = "src"
+tier = 2
+reason = "Merge drop-shadow color spaces before interpolation to prevent DCHECK crashes in dev builds"
+test = "test/engine/run_smoke"
+expires_on = "2027-06-30"
+
+[[patch]]
+id = "v8-cppgc-free-list-slow-check"
+path = "v8-cppgc-free-list-slow-check/v8-src-heap-cppgc-internal-free-list.cc.patch"
+repo = "v8"
+tier = 2
+reason = "Move quadratic FreeList::Size() check under ENABLE_SLOW_DCHECKS to avoid dev-build GC hangs"
+test = "test/engine/run_smoke"
+expires_on = "2027-06-30"
+
+[[patch]]
+id = "blink-svg-mixed-compositor-properties"
+path = "blink-svg-mixed-compositor-properties/third_party-blink-renderer-core-animation-compositor_animations.cc.patch"
+repo = "src"
+tier = 2
+reason = "Drop dev-build DCHECK on mixed SVG composited/non-composited animations, matching release fallback"
+test = "test/engine/run_smoke"
+expires_on = "2027-06-30"
+
+[[patch]]
+id = "audio-mute-keeps-stream-h"
+path = "audio-mute-keeps-stream/services-audio-output_controller.h.patch"
+repo = "src"
+tier = 2
+reason = "Declare OutputVolume() so muted tabs keep audio clock at volume 0.0 without freezing video"
+test = "test/engine/run_smoke"
+
+[[patch]]
+id = "audio-mute-keeps-stream-cc"
+path = "audio-mute-keeps-stream/services-audio-output_controller.cc.patch"
+repo = "src"
+tier = 2
+reason = "Keep muted audio stream at volume 0.0 (enforced in browser/audio service; page cannot unmute)"
+test = "test/engine/run_smoke"
+
+[[patch]]
+id = "audio-mute-keeps-stream-unittest"
+path = "audio-mute-keeps-stream/services-audio-output_controller_unittest.cc.patch"
+repo = "src"
+tier = 3
+reason = "Update OutputController unit tests for volume-0 muting"
+test = "services_unittests --gtest_filter=*AudioOutputControllerTest*"

@@ -12,7 +12,9 @@ bin=$out/notolibra_engine_smoke
   "$ENGINE/test/engine/smoke.mm" -o "$bin" || exit 1
 mkdir -p "$out/logs"
 log="$out/logs/engine-smoke-$(date +%Y%m%d-%H%M%S).log"
-"$bin" 2> "$log"
+scratch=$(mktemp -d) || exit 1
+trap 'rm -rf "$scratch"' EXIT
+TMPDIR="$scratch/" "$bin" 2> "$log"
 rc=$?
 echo "--- exit $rc; engine log $log ($(wc -l < "$log") lines)"
 exit $rc

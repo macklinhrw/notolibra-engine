@@ -23,6 +23,10 @@ enable_mdns = false
 enable_service_discovery = false
 enable_hangout_services_extension = false
 disable_fieldtrial_testing_config = true
+# Never compile IPC fuzzer hooks or /gen file-URL path aliasing into any build
+# (otherwise tools/ipc_fuzzer/ipc_fuzzer.gni enables it whenever
+# !is_component_build && !is_official_build, such as release_test.gn).
+enable_ipc_fuzzer = false
 
 # Media (plan §3.2): demux and parse H.264/AAC/HEVC, decode them with macOS.
 proprietary_codecs = true             # MP4/MSE H.264, AAC and HEVC demuxing and parsing

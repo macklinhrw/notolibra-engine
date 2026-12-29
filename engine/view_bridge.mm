@@ -195,30 +195,46 @@ bool ViewBridge::CaretRect(ne_rect* out_rect) {
 
 void ViewBridge::InitAsPopup(const gfx::Rect& content_rect,
                              uint64_t popup_parent_ns_view_id) {
-  next_->InitAsPopup(content_rect, popup_parent_ns_view_id);
+  if (next_) {
+    next_->InitAsPopup(content_rect, popup_parent_ns_view_id);
+  }
 }
 
 void ViewBridge::SetParentWebContentsNSView(uint64_t parent_ns_view_id) {
-  next_->SetParentWebContentsNSView(parent_ns_view_id);
+  if (next_) {
+    next_->SetParentWebContentsNSView(parent_ns_view_id);
+  }
 }
 
 void ViewBridge::DisableDisplay() {
-  next_->DisableDisplay();
+  if (next_) {
+    next_->DisableDisplay();
+  }
 }
 
 void ViewBridge::MakeFirstResponder() {
-  next_->MakeFirstResponder();
+  if (next_) {
+    next_->MakeFirstResponder();
+  }
 }
 
 void ViewBridge::SetBounds(const gfx::Rect& rect) {
-  next_->SetBounds(rect);
+  if (next_) {
+    next_->SetBounds(rect);
+  }
 }
 
 void ViewBridge::SetCALayerParams(gfx::CALayerParams ca_layer_params) {
-  // With remote Core Animation off (the engine's default), each display
-  // frame arrives as one IOSurface: the app shows it, so the in-process
-  // NSView, never on screen, isn't given it. A page in the back-forward
-  // cache shows nothing.
+  // Default (Remote Core Animation on): each display frame publishes a remote
+  // CAContext hosted directly by the app's CALayerHost (no full-pane IOSurface
+  // compositing, no per-frame CPU/Mach lookup). `--notolibra-frame-source=iosurface`
+  // sends a single IOSurface instead. Never pass either to the hidden NSView.
+  if (ca_layer_params.ca_context_id) {
+    if (IsCurrent()) {
+      tab_->OnRemoteLayerFrame(std::move(ca_layer_params));
+    }
+    return;
+  }
   if (ca_layer_params.io_surface_mach_port) {
     if (IsCurrent()) {
       tab_->OnCompositorFrame(ca_layer_params);
@@ -233,11 +249,18 @@ void ViewBridge::SetCALayerParams(gfx::CALayerParams ca_layer_params) {
 }
 
 void ViewBridge::SetBackgroundColor(uint32_t color) {
-  next_->SetBackgroundColor(color);
+  if (IsCurrent()) {
+    tab_->NotifyBackgroundColor(color);
+  }
+  if (next_) {
+    next_->SetBackgroundColor(color);
+  }
 }
 
 void ViewBridge::SetVisible(bool visible) {
-  next_->SetVisible(visible);
+  if (next_) {
+    next_->SetVisible(visible);
+  }
 }
 
 void ViewBridge::SetTooltipText(const std::u16string& display_text) {
@@ -253,18 +276,24 @@ void ViewBridge::SetTextInputState(ui::TextInputType text_input_type,
   if (IsCurrent()) {
     tab_->NotifyTextInputState(static_cast<int32_t>(text_input_type), flags);
   }
-  next_->SetTextInputState(text_input_type, flags);
+  if (next_) {
+    next_->SetTextInputState(text_input_type, flags);
+  }
 }
 
 void ViewBridge::SetTextSelection(const std::u16string& text,
                                   uint64_t offset,
                                   const gfx::Range& range) {
-  next_->SetTextSelection(text, offset, range);
+  if (next_) {
+    next_->SetTextSelection(text, offset, range);
+  }
 }
 
 void ViewBridge::SetCompositionRangeInfo(const gfx::Range& range) {
   composition_range_ = range;
-  next_->SetCompositionRangeInfo(range);
+  if (next_) {
+    next_->SetCompositionRangeInfo(range);
+  }
 }
 
 void ViewBridge::CancelComposition() {
@@ -272,15 +301,21 @@ void ViewBridge::CancelComposition() {
   if (IsCurrent()) {
     tab_->NotifyImeCancel();
   }
-  next_->CancelComposition();
+  if (next_) {
+    next_->CancelComposition();
+  }
 }
 
 void ViewBridge::SetShowingContextMenu(bool showing) {
-  next_->SetShowingContextMenu(showing);
+  if (next_) {
+    next_->SetShowingContextMenu(showing);
+  }
 }
 
 void ViewBridge::SetSupportsAutoFill(bool supports) {
-  next_->SetSupportsAutoFill(supports);
+  if (next_) {
+    next_->SetSupportsAutoFill(supports);
+  }
 }
 
 void ViewBridge::DisplayCursor(const ui::Cursor& cursor) {
@@ -297,12 +332,16 @@ void ViewBridge::DisplayCursor(const ui::Cursor& cursor) {
 }
 
 void ViewBridge::SetCursorLocked(bool locked) {
-  next_->SetCursorLocked(locked);
+  if (next_) {
+    next_->SetCursorLocked(locked);
+  }
 }
 
 void ViewBridge::SetCursorLockedUnacceleratedMovement(
     bool unaccelerated_movement) {
-  next_->SetCursorLockedUnacceleratedMovement(unaccelerated_movement);
+  if (next_) {
+    next_->SetCursorLockedUnacceleratedMovement(unaccelerated_movement);
+  }
 }
 
 void ViewBridge::ShowDictionaryOverlayForSelection() {
@@ -315,11 +354,15 @@ void ViewBridge::ShowDictionaryOverlay(
 
 void ViewBridge::LockKeyboard(
     const std::optional<std::vector<uint32_t>>& dom_codes) {
-  next_->LockKeyboard(dom_codes);
+  if (next_) {
+    next_->LockKeyboard(dom_codes);
+  }
 }
 
 void ViewBridge::UnlockKeyboard() {
-  next_->UnlockKeyboard();
+  if (next_) {
+    next_->UnlockKeyboard();
+  }
 }
 
 void ViewBridge::ShowSharingServicePicker(
@@ -333,17 +376,31 @@ void ViewBridge::ShowSharingServicePicker(
 }
 
 void ViewBridge::Destroy() {
-  next_->Destroy();
+  // Called by RenderWidgetHostViewMac::ShutdownAndDisconnect() right before it
+  // resets in_process_ns_view_bridge_. Clear our non-owning pointers so
+  // ~ViewBridge() never calls back into a freed RenderWidgetHostViewMac.
+  if (popup_runner_) {
+    if (Engine* engine = GetEngine()) {
+      engine->CancelRequest(popup_runner_->id());
+    }
+    popup_runner_.reset();
+  }
+  view_ = nullptr;
+  next_ = nullptr;
 }
 
 void ViewBridge::GestureScrollEventAck(
     std::unique_ptr<blink::WebCoalescedInputEvent> event,
     bool consumed) {
-  next_->GestureScrollEventAck(std::move(event), consumed);
+  if (next_) {
+    next_->GestureScrollEventAck(std::move(event), consumed);
+  }
 }
 
 void ViewBridge::DidOverscroll(blink::mojom::DidOverscrollParamsPtr params) {
-  next_->DidOverscroll(std::move(params));
+  if (next_) {
+    next_->DidOverscroll(std::move(params));
+  }
 }
 
 void ViewBridge::DisplayPopupMenu(remote_cocoa::mojom::PopupMenuPtr menu,

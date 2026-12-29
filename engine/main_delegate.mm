@@ -3,6 +3,7 @@
 
 #include "notolibra/engine/main_delegate.h"
 
+#import <Foundation/Foundation.h>
 #include <dlfcn.h>
 
 #include "base/apple/bundle_locations.h"
@@ -14,6 +15,8 @@
 #include "base/logging.h"
 #include "base/memory/ref_counted_memory.h"
 #include "base/path_service.h"
+#include "base/strings/string_util.h"
+#include "base/strings/sys_string_conversions.h"
 #include "content/public/browser/browser_main_runner.h"
 #include "content/public/common/content_paths.h"
 #include "content/public/common/content_switches.h"
@@ -31,6 +34,19 @@ namespace notolibra {
 namespace {
 constexpr char kBundleId[] = "com.notolibra.engine";
 constexpr char kHelperName[] = "Notolibra Engine Helper";
+
+bool IsValidBundleId(std::string_view id) {
+  if (id.empty() || id.size() > 128) {
+    return false;
+  }
+  for (char c : id) {
+    if (!base::IsAsciiAlpha(c) && !base::IsAsciiDigit(c) && c != '.' &&
+        c != '-' && c != '_') {
+      return false;
+    }
+  }
+  return true;
+}
 }  // namespace
 
 base::FilePath FrameworkPath() {
@@ -49,8 +65,29 @@ void SetUpBundlePaths() {
   base::FilePath framework = FrameworkPath();
   base::apple::SetOverrideFrameworkBundlePath(framework);
   // Children must share the browser's bundle id: the Mach port rendezvous
-  // server is named after it.
-  base::apple::SetBaseBundleIDOverride(kBundleId);
+  // server is named after it. Derive per-app bundle ID from NSBundle.mainBundle
+  // in the browser and propagate to children via kBaseBundleIdSwitch so
+  // distinct host apps do not share GPU Metal caches or preference plists.
+  std::string bundle_id = kBundleId;
+  if (const base::CommandLine* cmd = base::CommandLine::ForCurrentProcess()) {
+    if (cmd->HasSwitch(switches::kProcessType)) {
+      std::string inherited = cmd->GetSwitchValueASCII(kBaseBundleIdSwitch);
+      if (IsValidBundleId(inherited)) {
+        bundle_id = std::move(inherited);
+      }
+    } else {
+      @autoreleasepool {
+        NSString* main_id = NSBundle.mainBundle.bundleIdentifier;
+        if (main_id && main_id.length > 0) {
+          std::string candidate = base::SysNSStringToUTF8(main_id);
+          if (IsValidBundleId(candidate)) {
+            bundle_id = std::move(candidate);
+          }
+        }
+      }
+    }
+  }
+  base::apple::SetBaseBundleIDOverride(bundle_id);
   base::FilePath helper = framework.Append("Helpers")
                               .Append(std::string(kHelperName) + ".app")
                               .Append("Contents")
@@ -117,22 +154,40 @@ MainDelegate::~MainDelegate() = default;
 std::optional<int> MainDelegate::BasicStartupComplete() {
   SetUpBundlePaths();
   base::CommandLine* command_line = base::CommandLine::ForCurrentProcess();
-  // Pages are shown from their compositor's own output (Tab::
-  // OnCompositorFrame): with remote Core Animation off, the GPU process
-  // hands each frame to the browser as one IOSurface, as soon as it's
-  // drawn. Viz's capturer, the other source, copies each frame in a second
-  // display pass (`--notolibra-frame-source=capture` keeps it, for
-  // comparison). The browser process decides; children get its features.
+#if defined(OFFICIAL_BUILD)
+  if (!command_line->HasSwitch(switches::kProcessType)) {
+    // Defense-in-depth: official builds must never run with sandbox, web
+    // security, TLS verification, or keychain protections disabled.
+    static constexpr const char* kForbiddenOfficialSwitches[] = {
+        "no-sandbox",
+        "disable-web-security",
+        "allow-file-access-from-files",
+        "ignore-certificate-errors",
+        "remote-debugging-port",
+        "remote-debugging-pipe",
+        "use-mock-keychain",
+    };
+    for (const char* sw : kForbiddenOfficialSwitches) {
+      CHECK(!command_line->HasSwitch(sw))
+          << "Forbidden security-disabling switch in official build: --" << sw;
+    }
+  }
+#endif
+  // Default to Remote Core Animation (CALayerHost): the GPU process renders
+  // tiles and hardware video overlays directly into a remote CAContext hosted
+  // by the app's layer tree, matching Chrome's low GPU/WindowServer CPU.
+  // `--notolibra-frame-source=iosurface` restores single-IOSurface compositor
+  // output (sRGB) for per-frame pixel checks; `=capture` uses Viz's video
+  // capturer for comparison.
+  const std::string frame_source =
+      command_line->GetSwitchValueASCII(kFrameSourceSwitch);
   if (!command_line->HasSwitch(switches::kProcessType) &&
-      command_line->GetSwitchValueASCII(kFrameSourceSwitch) != "capture") {
+      frame_source == "iosurface") {
     std::string disabled =
         command_line->GetSwitchValueASCII(switches::kDisableFeatures);
     disabled += std::string(disabled.empty() ? "" : ",") +
                 "RemoteCoreAnimationAPI";
     command_line->AppendSwitchASCII(switches::kDisableFeatures, disabled);
-    // The display's output would be in its own colour space (Display P3 on
-    // Apple's screens); the app reads frames as sRGB, as the capturer gave
-    // them (pane snapshots, background samples).
     if (!command_line->HasSwitch(switches::kForceDisplayColorProfile)) {
       command_line->AppendSwitchASCII(switches::kForceDisplayColorProfile,
                                       "srgb");

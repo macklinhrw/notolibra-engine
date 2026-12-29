@@ -23,17 +23,15 @@ src/notolibra/scripts/sync                   # Chromium at CHROMIUM_VERSION, wit
 src/notolibra/scripts/build --config release_test notolibra/engine
 ```
 
-That leaves `NotolibraEngine.framework` and `libffmpeg.dylib` in
-`~/chromium/src/out/ReleaseTest`. The app's bundler packages them from there
-by default, or from `NOTOLIBRA_ENGINE_OUT`:
+This produces `NotolibraEngine.framework` and `libffmpeg.dylib` in `~/chromium/src/out/ReleaseTest` for development. From the engine checkout, run the checks below. The smoke program uses a fresh temporary profile and compares cookies and local storage on the same loopback origin across User, two independent chat sessions and Local. It also blocks direct and redirected test requests before they reach a loopback server. For the optional online revocation test, pipe a current Chromium CRLSet CRX3 into `LIBRA_SMOKE_CRLSET=1 test/engine/run_smoke "$PWD/../out/ReleaseTest"`. The test verifies acceptance and duplicate rejection. No package goes into the user's profile.
 
 ```sh
-cd <notolibra checkout>/native && cargo run -p bundle
+python3 scripts/check-security.py
+python3 scripts/check-chromium-updates.py --max-age-days 0
+test/engine/run_smoke "$PWD/../out/ReleaseTest"
 ```
 
-The app checks the engine's API version (`NE_API_VERSION` in
-`api/ne_engine.h`) when it loads it; `native/ENGINE_VERSION` in the app
-repository names the engine commit it was last built against.
+Use `scripts/build --config official notolibra/engine` for distribution. This checks the Chromium tag, patch series and deployed release first. The app's release verifier checks `ne_is_official_build()` in the actual framework. The release host requires API 3 and the exact Chromium pin in Libra's `crates/systems/web/ENGINE_VERSION`. Keep `api/ne_engine.h` identical to Libra's copy in `libra-engine-sys/include`. A change to the ABI or profile contract requires rebuilding the host and products.
 
 ## Layout
 
@@ -108,17 +106,27 @@ Current series:
 
 ## Frames
 
-Pages are shown from their compositor's own output (October 18, 2026, for
-hover latency; native/README.md, Browser engine). The engine turns off remote
-Core Animation (`RemoteCoreAnimationAPI`) and renders in sRGB
-(`--force-color-profile=srgb`), so the GPU process hands each display frame
-to the browser as one IOSurface through `SetCALayerParams`, which the view
-bridge passes to `Tab::OnCompositorFrame` and the app shows with no copy.
-Viz's capturer, used until then, saw a frame only as the display drew it and
-copied it in the display's next pass: a second draw and a GPU copy per frame,
-and the frame a pass later. `--notolibra-frame-source=capture` brings the
-capturer back for comparison. `ne_frame.capture_time_us` is when the engine
-had the frame (`base::TimeTicks` microseconds), so hosts can time the stages.
+By default, the engine keeps Chromium's remote Core Animation
+(`RemoteCoreAnimationAPI`) enabled: the GPU process commits its Core Animation
+layer tree (including hardware video overlays) directly to WindowServer and
+sends its `CAContextID` (`NE_SURFACE_CA_CONTEXT`) through `SetCALayerParams` to
+`Tab::OnRemoteLayerFrame`. Viz suppresses unchanged `CAContextID` updates so
+steady-state video and animations generate zero per-frame IPC or main-thread CA
+work in the host app, while `ne_tab_snapshot` (`RenderWidgetHostView::CopyFromSurface`,
+using a temporary `stay_hidden=true` capturer handle for hidden tabs) supplies
+BGRA snapshots on demand and `ne_tab_set_capture` enables per-tab IOSurface
+capture for embedded webviews. Hiding a tab (`ne_tab_set_visible(false)`) stops
+any capturer and releases the windowless capturer handle before `WasHidden()`,
+letting Chromium transition background and occluded tabs to `kHidden` (stopping
+`rAF` and compositing while preserving audio).
+
+`--notolibra-frame-source=iosurface` disables `RemoteCoreAnimationAPI` and
+forces sRGB (`--force-color-profile=srgb`) so each display frame is delivered as
+one IOSurface (`NE_SURFACE_IOSURFACE`) through `Tab::OnCompositorFrame` (used by
+per-frame pixel-inspection verification runs). `--notolibra-frame-source=capture`
+brings Viz's capturer back for comparison. `ne_frame.capture_time_us` is when
+the engine had the frame (`base::TimeTicks` microseconds), so hosts can time the
+stages.
 
 ## Paint holding and the surface colour
 
@@ -288,18 +296,47 @@ click. Now, as in Chromium:
   reports `"denied"` for a profile without one, a headless browser's tell.
   Asking goes through the app's permission prompt as before. The engine
   doesn't show notifications yet: the service drops them.
+- **Permissions**: `PermissionManager` (`engine/browser_context.cc`) follows
+  desktop Chrome's defaults so sites don't raise constant popups: low-risk
+  capabilities (`ClipboardSanitizedWrite`, `WakeLockScreen`, `PointerLock`,
+  `KeyboardLock`, `Sensors`, plain `Midi`, `BackgroundSync`, `BackgroundFetch`,
+  `PaymentHandler`, `ProtectedMediaIdentifier`, `DurableStorage`,
+  `StorageAccess`, `TopLevelStorageAccess`) are auto-granted without prompting,
+  desktop-blocked ones (`WakeLockSystem`, `PeriodicBackgroundSync`,
+  `AutomaticFullscreen`) are auto-denied, and privacy-sensitive capabilities
+  (`AudioCapture`, `VideoCapture`, `Geolocation`, `Notifications`,
+  `ClipboardReadWrite`, `MidiSysEx`, `LocalFonts`, `WindowManagement`,
+  `LocalNetwork`/`LoopbackNetwork`, etc.) ask the app via `NE_UI_PERMISSION`.
+  Remembered Allow/Block answers persist per origin in `Permissions.json`
+  inside the profile directory (opaque origins are never persisted).
+- **Media capture (`getUserMedia`)**: `Tab::RequestMediaAccessPermission` and
+  `Tab::CheckMediaAccessPermission` (`engine/tab_ui.mm`) route microphone and
+  camera requests (`DEVICE_AUDIO_CAPTURE`, `DEVICE_VIDEO_CAPTURE`) through
+  `PermissionController` / `PermissionManager` (`NE_UI_PERMISSION` with
+  `AudioCapture` / `VideoCapture`), check and request macOS `AVCaptureDevice`
+  authorization when not running with `--use-fake-device-for-media-stream`,
+  and resolve the requested device from `content::MediaCaptureDevices`.
+  Without this override, `WebContentsDelegate`'s default answered every
+  `getUserMedia()` call with `NOT_SUPPORTED` (`NotSupportedError`).
+  `test/engine/run_smoke` checks deny, grant, `enumerateDevices` labels,
+  remembered-origin reuse, and audio+video capture.
 - **The PDF viewer**: when the app handles PDFs (`pdf_directory`, above),
   `ContentClient::AddPlugins` registers one `application/pdf` plugin, as
   Electron and CEF do, so `navigator.pdfViewerEnabled` is true and
   `navigator.plugins` and `mimeTypes` list Chrome's five PDF viewers and two
   types (Blink makes those fixed lists). The plugin is never created.
 
-`window.chrome` is undefined in the engine (as in Electron); the app adds
-Chrome's `chrome.app`, `csi()` and `loadTimes()` at document start, which
-Google's sign-in requires (native/README.md → Google sign-in). Left as
-they are: the hidden verification window's `outerWidth`/`outerHeight` equal the page's
-and its `screenX`/`screenY` are 0. The app's check:
-`NOTOLIBRA_ENGINE_UI_TEST=1` (its first step, `engine-ui: fingerprint:`).
+- **`window.chrome`** (`engine/renderer/chrome_bindings.{h,cc}`): installed
+  natively in V8 from `FrameAgent::DidCreateScriptContext` (world 0) via
+  `content::GetOrCreateChromeObject` and `v8::Function::New`, providing
+  `chrome.app` (`isInstalled`, `InstallState`, `RunningState`, `getDetails`,
+  `getIsInstalled`, `installState`, `runningState`), `chrome.csi()`, and
+  `chrome.loadTimes()` backed by Blink's `WebPerformanceMetricsForReporting`
+  and `WebDocumentLoader`. Every method reports `[native code]` so Google
+  sign-in and anti-tamper checks see real native bindings. Left as they are:
+  the hidden verification window's `outerWidth`/`outerHeight` equal the page's
+  and its `screenX`/`screenY` are 0. The app's check:
+  `NOTOLIBRA_ENGINE_UI_TEST=1` (its first step, `engine-ui: fingerprint:`).
 
 ## Document-start parts
 
@@ -332,6 +369,45 @@ Each eval's `done` is called exactly once: with the result, or
 its renderer went away (`EvalReply` in `engine/tab.mm`). Before October 22,
 2026 a dropped callback was never answered, and the app waited out its
 timeout. `run_smoke` checks it (`eval-renderer-gone`).
+
+## Web API Mojo binders (`browser_client.cc`)
+
+Because the engine embeds `//content` rather than `//chrome`, Chromium's
+`BrowserInterfaceBrokerImpl` terminates any renderer (`bad_message` reason 123,
+`RESULT_CODE_KILLED_BAD_MESSAGE`) that requests a web-exposed Mojo interface
+whose binder lives only in `chrome/browser/chrome_browser_interface_binders.cc`
+(for example, signed-in `x.com` calling `navigator.setAppBadge()`).
+`BrowserClient::RegisterBrowserInterfaceBindersForFrame` and
+`RegisterBrowserInterfaceBindersForServiceWorker` bind self-owned stubs for
+`blink::mojom::BadgeService` (frame and Service Worker),
+`blink::mojom::PersistentRendererPrefsService`, `blink::mojom::ShareService`
+(responds `CANCELED`), and `media::mojom::OnDeviceSpeechRecognition` (responds
+`kUnavailable` / `false`), plus empty binders for
+`media::mojom::SpeechRecognitionRecognizerClient`,
+`blink::mojom::SubAppsService`, `blink::mojom::WebPrintingService`,
+`payments::mojom::DigitalGoodsFactory`, and
+`payments::facilitated::mojom::PaymentLinkHandler`.
+
+## External protocol handlers (`external_protocol.mm`)
+
+`BrowserClient::HandleExternalProtocol` handles custom URL schemes (`riotclient://`,
+`zoommtg://`, `slack://`, `mailto:`, etc.):
+- Denies unsafe schemes (`file`, `applescript`, `afp`, `javascript`, `data`,
+  `blob`, `view-source`, `local+`, single-character schemes, etc.), fenced
+  frames, and sandboxed iframes without `allow-top-navigation-to-custom-protocols`
+  (or `allow-top-navigation-by-user-activation` + user gesture), returning
+  `true` (`ERR_ABORTED`) so the current page stays intact.
+- Enforces per-tab anti-flooding (reset on `PrimaryPageChanged` and
+  `DidGetUserInteraction`) and coalesces duplicate requests while a prompt is
+  pending; for `target="_blank"` / `window.open` initial navigations, anchors
+  the prompt on the initiator's tab.
+- Resolves the macOS handler via `NSWorkspace` on a worker thread (skipping
+  unregistered schemes and self-launch bundle IDs), checks remembered
+  `protocol:<scheme>` entries in `Default/Permissions.json` (`PermissionManager`),
+  prompts via `NE_UI_EXTERNAL_PROTOCOL` (`origin`, `message=app_name`,
+  `detail=scheme`, `url`, `can_proceed=may_remember`), and launches via
+  `NSWorkspace` on approval (`--notolibra-external-protocol-dry-run` logs
+  instead of launching in hidden verification runs).
 
 ## Importing cookies and local storage
 
@@ -366,6 +442,12 @@ engine runs. Counts only are logged.
   and UTF-16 code units), so pages read the values exactly, unpaired
   surrogates included. The app passes UTF-16 for that reason. Then `Flush`,
   and `GetUsage` as a barrier before the completion.
+- **Clearing site data (`ne_profile_clear_site_data`)**: accepts a list of
+  HTTP(S) origins, deletes cookies matching each origin's exact host and
+  registrable domain across all cookie partitions
+  (`CookieManager::DeleteCookies`), clears LocalStorage, IndexedDB, Cache
+  Storage, Service Workers, and File Systems (`StoragePartition::ClearDataForOrigin`),
+  and flushes the cookie store before invoking `done`.
 - **Session cookies now survive a restart.** The network context had
   `persist_session_cookies` but not `restore_old_session_cookies`, so
   Chromium wrote session cookies to the database and deleted them as it

@@ -6,21 +6,26 @@
 #import <AppKit/AppKit.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <utility>
 
 #include "base/apple/owned_objc.h"
-#include "base/json/json_writer.h"
+#include "base/command_line.h"
 #include "base/compiler_specific.h"
+#include "base/json/json_writer.h"
 #include "base/logging.h"
+#include "base/numerics/checked_math.h"
 #include "base/strings/escape.h"
 #include "base/strings/stringprintf.h"
 #include "base/strings/sys_string_conversions.h"
 #include "base/strings/utf_string_conversions.h"
+#include "base/task/bind_post_task.h"
 #include "base/task/sequenced_task_runner.h"
 #include "components/input/native_web_keyboard_event.h"
+#include "content/browser/renderer_host/render_widget_host_view_mac.h"
 #include "content/public/browser/back_forward_cache.h"
 #include "content/public/browser/browser_context.h"
 #include "content/public/browser/host_zoom_map.h"
@@ -32,11 +37,14 @@
 #include "content/public/browser/render_frame_host.h"
 #include "content/public/browser/render_widget_host.h"
 #include "content/public/browser/render_widget_host_view.h"
+#include "content/public/browser/ssl_host_state_delegate.h"
+#include "content/public/browser/ssl_status.h"
 #include "content/public/browser/web_contents.h"
 #include "content/public/common/isolated_world_ids.h"
+#include "content/public/common/url_constants.h"
 #include "media/capture/mojom/video_capture_buffer.mojom.h"
 #include "media/capture/mojom/video_capture_types.mojom.h"
-#include "content/browser/renderer_host/render_widget_host_view_mac.h"
+#include "net/cert/cert_status_flags.h"
 #include "notolibra/engine/engine.h"
 #include "notolibra/engine/frame_agent.mojom.h"
 #include "notolibra/engine/languages.h"
@@ -52,6 +60,7 @@
 #include "third_party/blink/public/common/input/web_mouse_wheel_event.h"
 #include "third_party/blink/public/common/page/page_zoom.h"
 #include "third_party/blink/public/mojom/frame/find_in_page.mojom.h"
+#include "third_party/skia/include/core/SkImageInfo.h"
 #include "ui/base/cocoa/remote_layer_api.h"
 #include "ui/base/page_transition_types.h"
 #include "ui/gfx/geometry/point_f.h"
@@ -161,16 +170,72 @@ std::string CssColor(uint32_t argb) {
   return base::StringPrintf("#%06x", argb & 0xFFFFFF);
 }
 
+constexpr int kMaxConsecutiveJsDialogs = 16;
+
+bool IsRestrictedWebUiScheme(const GURL& url) {
+  return url.SchemeIs(content::kChromeUIScheme) ||
+         url.SchemeIs(content::kChromeUIUntrustedScheme) ||
+         url.SchemeIs(content::kChromeDevToolsScheme);
+}
+
+bool IsWebUiOrRestrictedFrame(content::RenderFrameHost* frame) {
+  if (!frame) {
+    return true;
+  }
+  if (frame->GetWebUI() != nullptr) {
+    return true;
+  }
+  return IsRestrictedWebUiScheme(frame->GetLastCommittedURL());
+}
+
+bool IsAllowedLoadUrl(const GURL& url) {
+  if (!url.is_valid()) {
+    return false;
+  }
+  if (url.SchemeIs(url::kJavaScriptScheme) || url.SchemeIs("vbscript")) {
+    return false;
+  }
+  if (IsRestrictedWebUiScheme(url)) {
+#if !defined(OFFICIAL_BUILD)
+    if (base::CommandLine::ForCurrentProcess()->HasSwitch(
+            kAllowDebugUrlsSwitch)) {
+      return true;
+    }
+#endif
+    return false;
+  }
+  if (url.SchemeIs(content::kViewSourceScheme)) {
+    GURL inner(url.GetContent());
+    return inner.is_valid() && inner.SchemeIsHTTPOrHTTPS();
+  }
+  return url.SchemeIsHTTPOrHTTPS() || url.IsAboutBlank() ||
+         url.SchemeIs(url::kDataScheme) || url.SchemeIsFile();
+}
+
 // A copy of `source` in an IOSurface of its own, so the frame stays as it
 // is while the compositor draws into its buffers again.
 base::apple::ScopedCFTypeRef<IOSurfaceRef> CopySurface(IOSurfaceRef source) {
+  if (!source || IOSurfaceGetPlaneCount(source) != 0) {
+    return base::apple::ScopedCFTypeRef<IOSurfaceRef>();
+  }
   const size_t width = IOSurfaceGetWidth(source);
   const size_t height = IOSurfaceGetHeight(source);
   const size_t bytes_per_row = IOSurfaceGetBytesPerRow(source);
+  const size_t bytes_per_element = IOSurfaceGetBytesPerElement(source);
+  const size_t alloc_size = IOSurfaceGetAllocSize(source);
+  if (width == 0 || height == 0 || bytes_per_row == 0 ||
+      bytes_per_element == 0) {
+    return base::apple::ScopedCFTypeRef<IOSurfaceRef>();
+  }
+  base::CheckedNumeric<size_t> src_bytes = height;
+  src_bytes *= bytes_per_row;
+  if (!src_bytes.IsValid() || src_bytes.ValueOrDie() > alloc_size) {
+    return base::apple::ScopedCFTypeRef<IOSurfaceRef>();
+  }
   NSDictionary* properties = @{
     (id)kIOSurfaceWidth : @(width),
     (id)kIOSurfaceHeight : @(height),
-    (id)kIOSurfaceBytesPerElement : @(IOSurfaceGetBytesPerElement(source)),
+    (id)kIOSurfaceBytesPerElement : @(bytes_per_element),
     (id)kIOSurfaceBytesPerRow : @(bytes_per_row),
     (id)kIOSurfacePixelFormat : @(IOSurfaceGetPixelFormat(source)),
   };
@@ -184,19 +249,36 @@ base::apple::ScopedCFTypeRef<IOSurfaceRef> CopySurface(IOSurfaceRef source) {
   if (color_space) {
     IOSurfaceSetValue(copy.get(), kIOSurfaceColorSpace, color_space.get());
   }
-  IOSurfaceLock(source, kIOSurfaceLockReadOnly, nullptr);
-  IOSurfaceLock(copy.get(), 0, nullptr);
-  const auto* from = static_cast<const uint8_t*>(IOSurfaceGetBaseAddress(source));
+  if (IOSurfaceLock(source, kIOSurfaceLockReadOnly, nullptr) !=
+      kIOReturnSuccess) {
+    return base::apple::ScopedCFTypeRef<IOSurfaceRef>();
+  }
+  if (IOSurfaceLock(copy.get(), 0, nullptr) != kIOReturnSuccess) {
+    IOSurfaceUnlock(source, kIOSurfaceLockReadOnly, nullptr);
+    return base::apple::ScopedCFTypeRef<IOSurfaceRef>();
+  }
+  const auto* from =
+      static_cast<const uint8_t*>(IOSurfaceGetBaseAddress(source));
   auto* to = static_cast<uint8_t*>(IOSurfaceGetBaseAddress(copy.get()));
   const size_t to_row = IOSurfaceGetBytesPerRow(copy.get());
-  const size_t row = std::min(bytes_per_row, to_row);
-  for (size_t y = 0; y < height; ++y) {
-    // SAFETY: both surfaces are `height` rows of at least `row` bytes.
-    UNSAFE_BUFFERS(std::memcpy(to + y * to_row, from + y * bytes_per_row, row));
+  const size_t to_alloc = IOSurfaceGetAllocSize(copy.get());
+  base::CheckedNumeric<size_t> dst_bytes = height;
+  dst_bytes *= to_row;
+  bool copied = false;
+  if (from && to && dst_bytes.IsValid() && dst_bytes.ValueOrDie() <= to_alloc) {
+    const size_t row = std::min(bytes_per_row, to_row);
+    for (size_t y = 0; y < height; ++y) {
+      // SAFETY: both surfaces verified above to hold `height` rows of at least
+      // `row` bytes within their respective alloc sizes.
+      UNSAFE_BUFFERS(
+          std::memcpy(to + y * to_row, from + y * bytes_per_row, row));
+    }
+    copied = true;
   }
   IOSurfaceUnlock(copy.get(), 0, nullptr);
   IOSurfaceUnlock(source, kIOSurfaceLockReadOnly, nullptr);
-  return copy;
+  return copied ? std::move(copy)
+                : base::apple::ScopedCFTypeRef<IOSurfaceRef>();
 }
 
 // Whether `surface`'s `content` is blank: every second pixel of every
@@ -206,19 +288,40 @@ base::apple::ScopedCFTypeRef<IOSurfaceRef> CopySurface(IOSurfaceRef source) {
 // form control or a thin rule on an empty page counts as painted (about 2 ms
 // for a 2,700 × 1,600 frame; only while a loaded page is held).
 bool Blank(IOSurfaceRef surface, const gfx::Rect& content, uint32_t allowed) {
-  if (!surface || content.IsEmpty()) {
+  if (!surface || content.IsEmpty() || content.x() < 0 || content.y() < 0 ||
+      IOSurfaceGetPlaneCount(surface) != 0 ||
+      IOSurfaceGetBytesPerElement(surface) != 4) {
     return false;
   }
-  IOSurfaceLock(surface, kIOSurfaceLockReadOnly, nullptr);
-  const auto* base = static_cast<const uint8_t*>(IOSurfaceGetBaseAddress(surface));
   const size_t stride = IOSurfaceGetBytesPerRow(surface);
+  const size_t alloc_size = IOSurfaceGetAllocSize(surface);
+  base::CheckedNumeric<size_t> row_needed = static_cast<size_t>(content.right());
+  row_needed *= 4;
+  base::CheckedNumeric<size_t> total_needed =
+      static_cast<size_t>(content.bottom());
+  total_needed *= stride;
+  if (!row_needed.IsValid() || row_needed.ValueOrDie() > stride ||
+      !total_needed.IsValid() || total_needed.ValueOrDie() > alloc_size) {
+    return false;
+  }
+  if (IOSurfaceLock(surface, kIOSurfaceLockReadOnly, nullptr) !=
+      kIOReturnSuccess) {
+    return false;
+  }
+  const auto* base =
+      static_cast<const uint8_t*>(IOSurfaceGetBaseAddress(surface));
+  if (!base) {
+    IOSurfaceUnlock(surface, kIOSurfaceLockReadOnly, nullptr);
+    return false;
+  }
   auto near = [](int a, int b) { return std::abs(a - b) <= 3; };
   int first[3] = {-1, -1, -1};
   bool uniform = true;
   for (int y = content.y(); y < content.bottom() && uniform; y += 2) {
     for (int x = content.x(); x < content.right() && uniform; x += 2) {
-      // SAFETY: within the surface (the content rect is inside it).
-      const uint8_t* pixel = UNSAFE_BUFFERS(base + static_cast<size_t>(y) * stride + static_cast<size_t>(x) * 4);
+      // SAFETY: bounds verified against stride and alloc_size above.
+      const uint8_t* pixel = UNSAFE_BUFFERS(
+          base + static_cast<size_t>(y) * stride + static_cast<size_t>(x) * 4);
       const int bgr[3] = {UNSAFE_BUFFERS(pixel[0]), UNSAFE_BUFFERS(pixel[1]),
                           UNSAFE_BUFFERS(pixel[2])};
       if (first[0] < 0) {
@@ -317,7 +420,8 @@ Tab::~Tab() {
   }
   held_frames_.clear();
   capture_handle_.RunAndReset();
-  // Views give their NSViews back before they go.
+  // Drop any bridges whose view went away before giving live NSViews back.
+  DropStaleBridges();
   bridges_.clear();
   Observe(nullptr);
   // The closing WebContents still calls its delegate (a tab playing sound
@@ -428,6 +532,12 @@ void Tab::NotifyTooltip(const std::string& text) {
   }
 }
 
+void Tab::NotifyBackgroundColor(uint32_t color) {
+  if (has_presenter_ && presenter_.on_background_color) {
+    presenter_.on_background_color(presenter_.user_data, color);
+  }
+}
+
 void Tab::ImeSetComposition(const std::u16string& text,
                             int selection_start,
                             int selection_end,
@@ -464,7 +574,13 @@ bool Tab::ImeCaretRect(ne_rect* out_rect) {
 }
 
 void Tab::Load(const std::string& url) {
-  content::NavigationController::LoadURLParams params((GURL(url)));
+  GURL gurl(url);
+  if (!IsAllowedLoadUrl(gurl)) {
+    LOG(WARNING) << "NotolibraEngine: blocked Tab::Load for disallowed URL: "
+                 << gurl.possibly_invalid_spec();
+    return;
+  }
+  content::NavigationController::LoadURLParams params(gurl);
   params.transition_type = ui::PageTransitionFromInt(
       ui::PAGE_TRANSITION_TYPED | ui::PAGE_TRANSITION_FROM_ADDRESS_BAR);
   web_contents_->GetController().LoadURLWithParams(params);
@@ -472,6 +588,9 @@ void Tab::Load(const std::string& url) {
 
 void Tab::SetPresenter(const ne_presenter* presenter) {
   if (presenter) {
+    if (presenter->size < sizeof(size_t)) {
+      return;
+    }
     presenter_ = {};
     // SAFETY: the caller's struct starts with its own size; at most
     // that much (and no more than ours) is copied.
@@ -483,13 +602,32 @@ void Tab::SetPresenter(const ne_presenter* presenter) {
       capturer_->RequestRefreshFrame();
     }
     if (holding_) {
-      // The held picture (a copy of the engine's own), if there is one.
+      // The held picture (a copy of the engine's own, or the held remote
+      // CAContext), if there is one.
       if (last_delivered_) {
         HeldFrame frame;
         frame.surface = last_delivered_;
         Deliver(std::move(frame), last_delivered_content_,
                 last_delivered_scale_, base::TimeTicks::Now());
+      } else if (last_delivered_context_id_ && !capture_requested_ &&
+                 presenter_.on_frame) {
+        ne_frame out = {sizeof(ne_frame)};
+        out.frame_id = 0;
+        out.kind = NE_SURFACE_CA_CONTEXT;
+        out.surface = reinterpret_cast<void*>(
+            static_cast<uintptr_t>(last_delivered_context_id_));
+        out.pixel_width = last_delivered_content_.width();
+        out.pixel_height = last_delivered_content_.height();
+        out.scale_factor = last_delivered_scale_;
+        out.content_rect = {0., 0.,
+                            static_cast<double>(out.pixel_width),
+                            static_cast<double>(out.pixel_height)};
+        out.capture_time_us =
+            (base::TimeTicks::Now() - base::TimeTicks()).InMicroseconds();
+        presenter_.on_frame(presenter_.user_data, &out);
       }
+    } else if (last_remote_context_id_ && !capture_requested_) {
+      PresentRemoteLayerFrame(base::TimeTicks::Now());
     } else {
       PresentCompositorFrame(base::TimeTicks::Now());
     }
@@ -500,9 +638,15 @@ void Tab::SetPresenter(const ne_presenter* presenter) {
 }
 
 void Tab::SetViewSize(double width, double height, double scale_factor) {
-  size_ = gfx::Size(std::max(1, static_cast<int>(width)),
-                    std::max(1, static_cast<int>(height)));
-  scale_factor_ = scale_factor > 0 ? scale_factor : 2.0;
+  constexpr double kMaxDim = 16384.0;
+  const double clamped_w =
+      std::isfinite(width) ? std::clamp(width, 1.0, kMaxDim) : 1.0;
+  const double clamped_h =
+      std::isfinite(height) ? std::clamp(height, 1.0, kMaxDim) : 1.0;
+  size_ = gfx::Size(static_cast<int>(clamped_w), static_cast<int>(clamped_h));
+  scale_factor_ = (std::isfinite(scale_factor) && scale_factor > 0.0)
+                      ? std::min(scale_factor, 8.0)
+                      : 2.0;
   ApplySize();
 }
 
@@ -523,9 +667,147 @@ void Tab::ApplySize() {
   }
 }
 
-// static
-bool Tab::FramesFromCompositor() {
-  return !ui::RemoteLayerAPISupported();
+bool Tab::NeedsVideoCapturer() const {
+  if (capture_requested_) {
+    return true;
+  }
+  return base::CommandLine::ForCurrentProcess()->GetSwitchValueASCII(
+             kFrameSourceSwitch) == "capture";
+}
+
+void Tab::SetCapture(bool enabled) {
+  if (capture_requested_ == enabled) {
+    return;
+  }
+  capture_requested_ = enabled;
+  if (enabled) {
+    EnsureCapture();
+    if (capturer_) {
+      capturer_->RequestRefreshFrame();
+    }
+  } else if (!NeedsVideoCapturer() && capturer_) {
+    capturer_->StopAndResetConsumer();
+    capturer_.reset();
+    captured_view_ = nullptr;
+    if (!holding_ && last_remote_context_id_) {
+      PresentRemoteLayerFrame(base::TimeTicks::Now());
+    }
+  }
+}
+
+void Tab::Snapshot(int32_t step, ne_snapshot_fn done, void* user_data) {
+  if (!done) {
+    return;
+  }
+  content::RenderWidgetHostView* rwhv = view();
+  if (!rwhv) {
+    base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
+        FROM_HERE,
+        base::BindOnce(done, user_data, NE_ERR_GONE, nullptr, 0, 0,
+                       scale_factor_));
+    return;
+  }
+  const int32_t clamped_step = std::max<int32_t>(1, step);
+  const double scale =
+      rwhv->GetDeviceScaleFactor() > 0 ? rwhv->GetDeviceScaleFactor()
+                                       : scale_factor_;
+  const gfx::Size pixels =
+      gfx::ToCeiledSize(gfx::ScaleSize(gfx::SizeF(size_), scale));
+  const gfx::Size out_size(std::max(1, pixels.width() / clamped_step),
+                           std::max(1, pixels.height() / clamped_step));
+  // If the tab is hidden, keep a temporary stay-hidden capturer handle alive
+  // until CopyFromSurface finishes so Viz can produce pixels without making
+  // the page visible.
+  base::ScopedClosureRunner temp_capture;
+  if (!visible_ && web_contents_) {
+    temp_capture = web_contents_->IncrementCapturerCount(
+        gfx::Size(), /*stay_hidden=*/true, /*stay_awake=*/false,
+        /*is_activity=*/false);
+  }
+  const double out_scale = scale / static_cast<double>(clamped_step);
+  rwhv->CopyFromSurface(
+      gfx::Rect(), out_size, base::Seconds(5),
+      base::BindPostTaskToCurrentDefault(base::BindOnce(
+          [](base::WeakPtr<Tab> self, ne_snapshot_fn done, void* user_data,
+             double out_scale, base::ScopedClosureRunner /*keep_capture*/,
+             const content::CopyFromSurfaceResult& result) {
+            if (!self) {
+              done(user_data, NE_ERR_GONE, nullptr, 0, 0, out_scale);
+              return;
+            }
+            if (!result.has_value() || result->bitmap.drawsNothing()) {
+              done(user_data, NE_ERR_FAILED, nullptr, 0, 0, out_scale);
+              return;
+            }
+            const SkBitmap& bitmap = result->bitmap;
+            const int32_t width = bitmap.width();
+            const int32_t height = bitmap.height();
+            if (width <= 0 || height <= 0) {
+              done(user_data, NE_ERR_FAILED, nullptr, 0, 0, out_scale);
+              return;
+            }
+            std::vector<uint8_t> bgra(static_cast<size_t>(width) *
+                                      static_cast<size_t>(height) * 4);
+            SkImageInfo info = SkImageInfo::Make(
+                width, height, kBGRA_8888_SkColorType, kPremul_SkAlphaType);
+            if (!bitmap.readPixels(info, bgra.data(),
+                                   static_cast<size_t>(width) * 4, 0, 0)) {
+              done(user_data, NE_ERR_FAILED, nullptr, 0, 0, out_scale);
+              return;
+            }
+            done(user_data, NE_OK, bgra.data(), width, height, out_scale);
+          },
+          weak_factory_.GetWeakPtr(), done, user_data, out_scale,
+          std::move(temp_capture))));
+}
+
+void Tab::OnRemoteLayerFrame(gfx::CALayerParams params) {
+  if (params.ca_context_fence_mach_port.is_valid()) {
+    ca_context_fence_ports_.push_back(
+        std::move(params.ca_context_fence_mach_port));
+    // Matches DisplayCALayerTree: retain recent fence ports to avoid flicker.
+    constexpr size_t kMaxFencePorts = 16;
+    while (ca_context_fence_ports_.size() > kMaxFencePorts) {
+      ca_context_fence_ports_.pop_front();
+    }
+  }
+  last_remote_context_id_ = params.ca_context_id;
+  last_output_size_ = params.pixel_size;
+  last_output_scale_ = params.scale_factor;
+  last_output_time_ = base::TimeTicks::Now();
+  if (holding_) {
+    if (FrameShowsPaint()) {
+      EndHold("painted");
+    } else {
+      MaybeEndHoldAfterLoad();
+    }
+    return;
+  }
+  if (!capture_requested_) {
+    PresentRemoteLayerFrame(last_output_time_);
+  }
+}
+
+void Tab::PresentRemoteLayerFrame(base::TimeTicks produced) {
+  if (!last_remote_context_id_ || !has_presenter_ || !presenter_.on_frame ||
+      capture_requested_) {
+    return;
+  }
+  ne_frame out = {sizeof(ne_frame)};
+  out.frame_id = 0;
+  out.kind = NE_SURFACE_CA_CONTEXT;
+  out.surface = reinterpret_cast<void*>(
+      static_cast<uintptr_t>(last_remote_context_id_));
+  out.pixel_width = last_output_size_.width();
+  out.pixel_height = last_output_size_.height();
+  out.scale_factor = last_output_scale_;
+  out.content_rect = {0., 0., static_cast<double>(last_output_size_.width()),
+                      static_cast<double>(last_output_size_.height())};
+  out.capture_time_us = (produced - base::TimeTicks()).InMicroseconds();
+  last_delivered_context_id_ = last_remote_context_id_;
+  last_delivered_content_ = gfx::Rect(last_output_size_);
+  last_delivered_scale_ = last_output_scale_;
+  presenter_.on_frame(presenter_.user_data, &out);
 }
 
 void Tab::OnCompositorFrame(const gfx::CALayerParams& params) {
@@ -591,7 +873,7 @@ void Tab::Deliver(HeldFrame frame,
 
 void Tab::EnsureCapture() {
   content::RenderWidgetHostView* rwhv = view();
-  if (!rwhv || !has_presenter_ || FramesFromCompositor()) {
+  if (!visible_ || !rwhv || !has_presenter_ || !NeedsVideoCapturer()) {
     return;
   }
   if (rwhv == captured_view_ && capturer_) {
@@ -663,9 +945,33 @@ void Tab::OnLog(const std::string& message) {
 }
 
 void Tab::SetVisible(bool visible) {
+  if (visible == visible_) {
+    return;
+  }
+  visible_ = visible;
   if (visible) {
+    // Re-acquire the capturer count so the windowless view stays active while
+    // visible in the app.
+    if (!capture_handle_) {
+      capture_handle_ = web_contents_->IncrementCapturerCount(
+          gfx::Size(), /*stay_hidden=*/false, /*stay_awake=*/false,
+          /*is_activity=*/false);
+    }
     web_contents_->WasShown();
+    EnsureCapture();
+    if (capturer_) {
+      capturer_->RequestRefreshFrame();
+    }
   } else {
+    // Release the capturer count before WasHidden() so Chromium's
+    // CalculatePageVisibilityState() actually transitions to kHidden (pausing
+    // rAF, video compositing, and throttling timers while keeping audio alive).
+    if (capturer_) {
+      capturer_->StopAndResetConsumer();
+      capturer_.reset();
+      captured_view_ = nullptr;
+    }
+    capture_handle_.RunAndReset();
     web_contents_->WasHidden();
   }
 }
@@ -878,6 +1184,12 @@ void Tab::Eval(const std::string& script,
                ne_eval_fn done,
                void* user_data) {
   content::RenderFrameHost* frame = web_contents_->GetPrimaryMainFrame();
+  if (IsWebUiOrRestrictedFrame(frame)) {
+    if (done) {
+      done(user_data, NE_ERR_UNSUPPORTED, nullptr);
+    }
+    return;
+  }
   auto callback = EvalReply::Callback(done, user_data);
   if (reason == NE_EVAL_APP_FEATURE) {
     frame->ExecuteJavaScriptInIsolatedWorld(
@@ -917,6 +1229,12 @@ void Tab::EvalInFrame(ne_frame_id id,
     }
     return;
   }
+  if (IsWebUiOrRestrictedFrame(frame)) {
+    if (done) {
+      done(user_data, NE_ERR_UNSUPPORTED, nullptr);
+    }
+    return;
+  }
   auto callback = EvalReply::Callback(done, user_data);
   if (world == NE_WORLD_APP) {
     frame->ExecuteJavaScriptInIsolatedWorld(
@@ -945,16 +1263,66 @@ void Tab::ForEachFrame(ne_frame_fn fn, void* user_data) {
 
 void Tab::NotifyNavigationState() {
   Engine* engine = GetEngine();
-  if (!engine->has_ui_delegate || !engine->ui_delegate.on_navigation_state) {
+  if (engine->has_ui_delegate && engine->ui_delegate.on_navigation_state) {
+    std::string url = web_contents_->GetVisibleURL().spec();
+    std::string title = base::UTF16ToUTF8(web_contents_->GetTitle());
+    auto& controller = web_contents_->GetController();
+    engine->ui_delegate.on_navigation_state(
+        engine->ui_delegate.user_data, handle_, {url.data(), url.size()},
+        {title.data(), title.size()}, web_contents_->IsLoading(),
+        controller.CanGoBack(), controller.CanGoForward());
+  }
+  NotifySecurityState();
+}
+
+void Tab::NotifySecurityState() {
+  Engine* engine = GetEngine();
+  if (!engine || !engine->has_ui_delegate ||
+      !engine->ui_delegate.on_security_state) {
     return;
   }
-  std::string url = web_contents_->GetVisibleURL().spec();
-  std::string title = base::UTF16ToUTF8(web_contents_->GetTitle());
-  auto& controller = web_contents_->GetController();
-  engine->ui_delegate.on_navigation_state(
-      engine->ui_delegate.user_data, handle_, {url.data(), url.size()},
-      {title.data(), title.size()}, web_contents_->IsLoading(),
-      controller.CanGoBack(), controller.CanGoForward());
+  content::NavigationEntry* entry =
+      web_contents_->GetController().GetVisibleEntry();
+  int32_t state = NE_SECURITY_UNKNOWN;
+  uint32_t cert_status = 0;
+  if (entry) {
+    const GURL& url = entry->GetVirtualURL();
+    const content::SSLStatus& ssl = entry->GetSSL();
+    cert_status = ssl.cert_status;
+    if (url.SchemeIsCryptographic()) {
+      bool has_cert_exception = net::IsCertStatusError(ssl.cert_status);
+      if (!has_cert_exception) {
+        if (content::SSLHostStateDelegate* ssl_state =
+                web_contents_->GetBrowserContext()->GetSSLHostStateDelegate()) {
+          has_cert_exception = ssl_state->HasAllowException(
+              url.GetHost(),
+              web_contents_->GetBrowserContext()->GetDefaultStoragePartition());
+        }
+      }
+      constexpr int kMixedFlags =
+          content::SSLStatus::DISPLAYED_INSECURE_CONTENT |
+          content::SSLStatus::RAN_INSECURE_CONTENT |
+          content::SSLStatus::DISPLAYED_CONTENT_WITH_CERT_ERRORS |
+          content::SSLStatus::RAN_CONTENT_WITH_CERT_ERRORS;
+      if (has_cert_exception) {
+        state = NE_SECURITY_CERT_ERROR_OVERRIDDEN;
+      } else if ((ssl.content_status & kMixedFlags) != 0) {
+        state = NE_SECURITY_MIXED_CONTENT;
+      } else if (ssl.initialized && ssl.certificate) {
+        state = NE_SECURITY_SECURE;
+      } else {
+        state = NE_SECURITY_UNKNOWN;
+      }
+    } else if (url.SchemeIs(url::kHttpScheme)) {
+      state = NE_SECURITY_HTTP;
+    }
+  }
+  engine->ui_delegate.on_security_state(engine->ui_delegate.user_data, handle_,
+                                        state, cert_status);
+}
+
+void Tab::DidChangeVisibleSecurityState() {
+  NotifySecurityState();
 }
 
 void Tab::NavigationStateChanged(content::WebContents* source,
@@ -975,16 +1343,28 @@ content::WebContents* Tab::AddNewContents(
     const blink::mojom::WindowFeatures& window_features,
     bool user_gesture,
     bool* was_blocked) {
+  // Block unprompted popups / tabs opened without a user gesture.
+  if (!user_gesture &&
+      (disposition == WindowOpenDisposition::NEW_POPUP ||
+       disposition == WindowOpenDisposition::NEW_FOREGROUND_TAB ||
+       disposition == WindowOpenDisposition::NEW_BACKGROUND_TAB ||
+       disposition == WindowOpenDisposition::NEW_WINDOW)) {
+    if (was_blocked) {
+      *was_blocked = true;
+    }
+    return nullptr;
+  }
   // The new page is offered to the app as a tab of its own; the app adopts
   // it or declines (and may load the URL itself, as the CEF pane did).
   auto* new_handle = new ne_tab;
   new_handle->impl = std::make_unique<Tab>(new_handle, std::move(new_contents));
-  content::WebContents* contents = new_handle->impl->web_contents();
+  base::WeakPtr<content::WebContents> weak_contents =
+      new_handle->impl->web_contents()->GetWeakPtr();
   OfferNewTab(new_handle, target_url, disposition);
   if (was_blocked) {
     *was_blocked = false;
   }
-  return contents;
+  return weak_contents.get();
 }
 
 content::WebContents* Tab::OpenURLFromTab(
@@ -1012,6 +1392,7 @@ content::WebContents* Tab::OpenURLFromTab(
       new_handle->impl = std::make_unique<Tab>(
           new_handle, content::WebContents::Create(create));
       target = new_handle->impl->web_contents();
+      base::WeakPtr<content::WebContents> weak_target = target->GetWeakPtr();
       base::WeakPtr<content::NavigationHandle> navigation =
           target->GetController().LoadURLWithParams(
               content::NavigationController::LoadURLParams(params));
@@ -1019,7 +1400,7 @@ content::WebContents* Tab::OpenURLFromTab(
         std::move(navigation_handle_callback).Run(*navigation);
       }
       OfferNewTab(new_handle, params.url, params.disposition);
-      return target;
+      return weak_target.get();
     }
     default:
       return nullptr;
@@ -1172,25 +1553,37 @@ void Tab::ReadyToCommitNavigation(
     }
     return;
   }
+  const GURL& nav_url = navigation_handle->GetURL();
+  if (is_main) {
+    is_browser_blank_ =
+        nav_url.IsAboutBlank() && !navigation_handle->IsRendererInitiated();
+  }
+  // Never inject document_start scripts into privileged WebUI or DevTools
+  // frames, or into intercepted synthetic PDF placeholder pages.
+  if (frame->GetWebUI() != nullptr || IsRestrictedWebUiScheme(nav_url) ||
+      pdf_navigations_.contains(navigation_handle->GetNavigationId())) {
+    return;
+  }
   // about:blank the app opened (typed, or a new tab's) is in its surface
   // colour, not white. Pages' own about:blank documents are left as they are.
   std::string blank_style;
-  if (is_main && surface_color_ && navigation_handle->GetURL().IsAboutBlank() &&
-      !navigation_handle->IsRendererInitiated()) {
+  if (is_main && surface_color_ && is_browser_blank_) {
     blank_style = BlankPageScript();
   }
   Engine* engine = GetEngine();
-  if (!engine->document_start && blank_style.empty()) {
+  const bool allow_app_scripts =
+      engine->document_start != nullptr && nav_url.SchemeIsHTTPOrHTTPS();
+  if (!allow_app_scripts && blank_style.empty()) {
     return;
   }
-  const std::string url = navigation_handle->GetURL().spec();
+  const std::string url = nav_url.spec();
   const std::string top =
       is_main ? url
               : web_contents_->GetPrimaryMainFrame()->GetLastCommittedURL().spec();
   const ne_frame_id id = navigation_handle->GetFrameTreeNodeId().value();
   auto ask = [&](ne_frame_id frame_id, const std::string& frame_url,
                  bool main) {
-    if (!engine->document_start) {
+    if (!allow_app_scripts) {
       return std::string();
     }
     const char* script = engine->document_start(
@@ -1229,6 +1622,9 @@ void Tab::DidFinishNavigation(content::NavigationHandle* navigation_handle) {
     return;
   }
   if (navigation_handle->IsInPrimaryMainFrame()) {
+    if (!navigation_handle->IsRendererInitiated()) {
+      can_launch_external_protocol_ = true;
+    }
     // A PDF's document: the app hears it before the commit (it shows the
     // PDF over it), and it never enters the back-forward cache (going back
     // to it fetches the PDF again, so the app always has its file).
@@ -1295,11 +1691,19 @@ void Tab::RenderFrameHostChanged(content::RenderFrameHost* old_host,
 }
 
 void Tab::PrimaryPageChanged(content::Page& page) {
+  // Do NOT reset can_launch_external_protocol_ here: renderer-initiated
+  // navigations must not bypass external protocol anti-flood throttling.
+  js_dialog_count_ = 0;
   EnsureViewBridge();
   EnsureCapture();
   ApplySize();
   ApplySurfaceColor(view());
   NotifyNavigationState();
+}
+
+void Tab::DidGetUserInteraction(const blink::WebInputEvent& event) {
+  can_launch_external_protocol_ = true;
+  js_dialog_count_ = 0;
 }
 
 void Tab::OnFirstContentfulPaintInPrimaryMainFrame(
@@ -1337,7 +1741,8 @@ bool Tab::FrameShowsPaint() const {
   // A frame reaches the view as the GPU process swaps it, up to about a
   // display refresh before the presentation time the paint reports (16 ms
   // measured at 120 Hz); one drawn earlier than that is from before it.
-  return hold_paint_time_ && last_output_ &&
+  const bool has_frame = last_output_ || last_remote_context_id_ != 0;
+  return hold_paint_time_ && has_frame &&
          RendererDrawnInto(last_output_time_) &&
          last_output_time_ >= *hold_paint_time_ - base::Milliseconds(25);
 }
@@ -1425,7 +1830,10 @@ void Tab::EndHold(const char* why) {
           << " ms";
   // The new document's latest frame, if it drew one meanwhile (else its
   // next frame comes as usual), then the app hears the hold ended.
-  if (last_output_ && last_output_time_ >= hold_started_) {
+  if (last_remote_context_id_ && !capture_requested_ &&
+      last_output_time_ >= hold_started_) {
+    PresentRemoteLayerFrame(last_output_time_);
+  } else if (last_output_ && last_output_time_ >= hold_started_) {
     PresentCompositorFrame(last_output_time_);
   }
   NotifyFirstPaint();
@@ -1443,7 +1851,13 @@ void Tab::MaybeEndHoldAfterLoad() {
   if (!holding_ || !(hold_committed_ || !hold_navigation_) ||
       web_contents_->IsLoading() || hold_loaded_at_.is_null() ||
       base::TimeTicks::Now() - hold_loaded_at_ < kHoldLoadGrace ||
-      !last_output_ || !RendererDrawnInto(last_output_time_)) {
+      !RendererDrawnInto(last_output_time_)) {
+    return;
+  }
+  if (!last_output_) {
+    if (last_remote_context_id_) {
+      EndHold("loaded");
+    }
     return;
   }
   gfx::Rect content(last_output_size_);
@@ -1461,10 +1875,11 @@ void Tab::SetSurfaceColor(uint32_t argb) {
   surface_color_ = argb ? (argb | 0xFF000000) : 0;
   ApplySurfaceColor(view());
   content::RenderFrameHost* main = web_contents_->GetPrimaryMainFrame();
-  if (surface_color_ && main && main->IsRenderFrameLive() &&
+  if (surface_color_ && is_browser_blank_ && main && main->IsRenderFrameLive() &&
       main->GetLastCommittedURL().IsAboutBlank()) {
-    main->ExecuteJavaScript(base::UTF8ToUTF16(BlankPageScript()),
-                            base::NullCallback());
+    main->ExecuteJavaScriptInIsolatedWorld(
+        base::UTF8ToUTF16(BlankPageScript()), base::NullCallback(),
+        content::ISOLATED_WORLD_ID_CONTENT_END);
   }
 }
 
@@ -1611,10 +2026,14 @@ void Tab::NotifyPdf(const PdfSaver& saver, ne_pdf_event_kind kind) {
 }
 
 void Tab::PdfDocumentCommitted(uint64_t shown_pdf) {
+  base::WeakPtr<Tab> self = weak_factory_.GetWeakPtr();
   if (shown_pdf) {
     auto pdf = pdfs_.find(shown_pdf);
     if (pdf != pdfs_.end()) {
       NotifyPdf(*pdf->second.saver, NE_PDF_COMMITTED);
+      if (!self) {
+        return;
+      }
     }
   }
   // The other PDFs are no longer shown: stop saving them (their files stay
@@ -1660,6 +2079,15 @@ void Tab::RunJavaScriptDialog(content::WebContents* web_contents,
                               const std::u16string& default_prompt_text,
                               DialogClosedCallback callback,
                               bool* did_suppress_message) {
+  // Suppress JS dialogs from background tabs or dialog-flooding pages.
+  if (!visible_ || js_dialog_count_ >= kMaxConsecutiveJsDialogs) {
+    if (did_suppress_message) {
+      *did_suppress_message = true;
+    }
+    std::move(callback).Run(false, std::u16string());
+    return;
+  }
+  ++js_dialog_count_;
   std::string origin = render_frame_host->GetLastCommittedOrigin().Serialize();
   std::string message = base::UTF16ToUTF8(message_text);
   std::string default_text = base::UTF16ToUTF8(default_prompt_text);
@@ -1705,7 +2133,10 @@ void Tab::RunBeforeUnloadDialog(content::WebContents* web_contents,
 }
 
 void Tab::CancelDialogs(content::WebContents* web_contents, bool reset_state) {
-  GetEngine()->CancelRequestsFor(this);
+  if (reset_state) {
+    js_dialog_count_ = 0;
+  }
+  GetEngine()->CancelJsDialogsFor(this);
 }
 
 }  // namespace notolibra

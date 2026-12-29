@@ -21,6 +21,7 @@
 #include "net/base/net_errors.h"
 #include "net/http/http_response_headers.h"
 #include "notolibra/engine/engine.h"
+#include "notolibra/engine/quarantine_mac.h"
 #include "notolibra/engine/tab.h"
 #include "services/network/public/cpp/resource_request.h"
 #include "services/network/public/cpp/url_loader_completion_status.h"
@@ -28,6 +29,7 @@
 #include "services/network/public/mojom/fetch_api.mojom-shared.h"
 #include "services/network/public/mojom/parsed_headers.mojom.h"
 #include "services/network/public/mojom/url_response_head.mojom.h"
+#include "services/network/public/mojom/web_sandbox_flags.mojom.h"
 
 namespace notolibra {
 
@@ -36,6 +38,10 @@ namespace {
 constexpr char kPdfMimeType[] = "application/pdf";
 // Progress reaches the app at most this often.
 constexpr base::TimeDelta kProgressInterval = base::Milliseconds(100);
+// Cap embedded PDF URLs and saved PDF sizes to prevent browser DoS / disk fill.
+constexpr size_t kMaxPdfUrlLength = 8192;
+constexpr int64_t kMaxPdfBytes = 256LL * 1024 * 1024;
+constexpr int64_t kMaxPdfInFlightBytes = 64LL * 1024 * 1024;
 
 bool IsPdfResponse(const GURL& url, network::mojom::URLResponseHead* head) {
   if (head->mime_type == "text/pdf") {
@@ -56,54 +62,92 @@ bool IsPdfResponse(const GURL& url, network::mojom::URLResponseHead* head) {
   return true;
 }
 
-// The response's CSP would apply to the engine's document; only its
-// frame-ancestors directive still matters (who may frame the PDF). From
-// Chrome's PluginResponseInterceptorURLLoaderThrottle
-// (chrome/browser/plugins/, BSD-3-Clause).
-void ClearAllButFrameAncestors(network::mojom::URLResponseHead* head) {
+// The response's CSP would apply to the engine's synthetic document; preserve
+// both `frame-ancestors` (who may frame the PDF) and `sandbox` (opaque origin
+// isolation requested by the server), strip `Refresh`, and enforce a strict
+// no-script policy on the synthetic placeholder HTML.
+void PreserveSecurityHeadersForPdf(network::mojom::URLResponseHead* head) {
   if (head->headers) {
     head->headers->RemoveHeader("Content-Security-Policy");
     head->headers->RemoveHeader("Content-Security-Policy-Report-Only");
+    head->headers->RemoveHeader("Refresh");
   }
   if (!head->parsed_headers) {
+    if (head->headers) {
+      head->headers->AddHeader(
+          "Content-Security-Policy",
+          "default-src 'none'; script-src 'none'; object-src 'none'; "
+          "style-src 'unsafe-inline'; base-uri 'none'");
+    }
     return;
   }
   std::vector<network::mojom::ContentSecurityPolicyPtr>& csp =
       head->parsed_headers->content_security_policy;
-  std::vector<network::mojom::ContentSecurityPolicyPtr> cleared;
+  std::vector<network::mojom::ContentSecurityPolicyPtr> kept;
   for (auto& policy : csp) {
     auto frame_ancestors = policy->directives.find(
         network::mojom::CSPDirectiveName::FrameAncestors);
-    if (frame_ancestors == policy->directives.end()) {
+    const bool has_frame_ancestors =
+        frame_ancestors != policy->directives.end();
+    const bool has_sandbox =
+        policy->sandbox != network::mojom::WebSandboxFlags::kNone ||
+        policy->raw_directives.contains(
+            network::mojom::CSPDirectiveName::Sandbox);
+    if (!has_frame_ancestors && !has_sandbox) {
       continue;
     }
-    auto cleared_policy = network::mojom::ContentSecurityPolicy::New();
-    cleared_policy->self_origin = std::move(policy->self_origin);
-    cleared_policy->header = std::move(policy->header);
-    cleared_policy->header->header_value = "";
-    cleared_policy
-        ->directives[network::mojom::CSPDirectiveName::FrameAncestors] =
-        std::move(frame_ancestors->second);
-    auto raw_frame_ancestors = policy->raw_directives.find(
-        network::mojom::CSPDirectiveName::FrameAncestors);
-    if (raw_frame_ancestors != policy->raw_directives.end()) {
-      cleared_policy->header->header_value =
-          "frame-ancestors " + raw_frame_ancestors->second;
+    auto kept_policy = network::mojom::ContentSecurityPolicy::New();
+    kept_policy->self_origin = std::move(policy->self_origin);
+    kept_policy->header = std::move(policy->header);
+    kept_policy->header->header_value = "";
+    std::vector<std::string> parts;
+    if (has_frame_ancestors) {
+      kept_policy
+          ->directives[network::mojom::CSPDirectiveName::FrameAncestors] =
+          std::move(frame_ancestors->second);
+      auto raw_fa = policy->raw_directives.find(
+          network::mojom::CSPDirectiveName::FrameAncestors);
+      if (raw_fa != policy->raw_directives.end()) {
+        parts.push_back("frame-ancestors " + raw_fa->second);
+        kept_policy
+            ->raw_directives[network::mojom::CSPDirectiveName::FrameAncestors] =
+            std::move(raw_fa->second);
+      }
+    }
+    if (has_sandbox) {
+      kept_policy->sandbox = policy->sandbox;
+      auto raw_sb = policy->raw_directives.find(
+          network::mojom::CSPDirectiveName::Sandbox);
+      if (raw_sb != policy->raw_directives.end()) {
+        parts.push_back(raw_sb->second.empty()
+                            ? "sandbox"
+                            : ("sandbox " + raw_sb->second));
+        kept_policy->raw_directives[network::mojom::CSPDirectiveName::Sandbox] =
+            std::move(raw_sb->second);
+      } else {
+        parts.push_back("sandbox");
+      }
+    }
+    if (!parts.empty()) {
+      kept_policy->header->header_value = base::JoinString(parts, "; ");
       if (head->headers) {
         head->headers->AddHeader(
-            cleared_policy->header->type ==
+            kept_policy->header->type ==
                     network::mojom::ContentSecurityPolicyType::kEnforce
                 ? "Content-Security-Policy"
                 : "Content-Security-Policy-Report-Only",
-            cleared_policy->header->header_value);
+            kept_policy->header->header_value);
       }
-      cleared_policy
-          ->raw_directives[network::mojom::CSPDirectiveName::FrameAncestors] =
-          std::move(raw_frame_ancestors->second);
     }
-    cleared.push_back(std::move(cleared_policy));
+    kept.push_back(std::move(kept_policy));
   }
-  csp.swap(cleared);
+  csp.swap(kept);
+  if (head->headers) {
+    head->headers->AddHeader(
+        "Content-Security-Policy",
+        "default-src 'none'; script-src 'none'; object-src 'none'; "
+        "style-src 'unsafe-inline'; base-uri 'none'");
+  }
 }
 
 class PdfThrottle : public blink::URLLoaderThrottle {
@@ -157,10 +201,21 @@ class PdfThrottle : public blink::URLLoaderThrottle {
     }
     const std::string file_name = name.BaseName().value();
 
+    if (response_url.spec().size() > kMaxPdfUrlLength) {
+      delegate_->CancelWithError(net::ERR_INVALID_URL,
+                                 "PDF URL exceeds maximum length");
+      return;
+    }
+    const int64_t total = head->content_length;
+    if (main_frame_ && total > kMaxPdfBytes) {
+      delegate_->CancelWithError(net::ERR_FILE_TOO_BIG,
+                                 "PDF exceeds maximum size");
+      return;
+    }
+
     const std::string payload =
         tab->PdfDocumentHtml(file_name, response_url, main_frame_);
-    ClearAllButFrameAncestors(head);
-    const int64_t total = head->content_length;
+    PreserveSecurityHeadersForPdf(head);
 
     // The engine's document replaces the body; the original stream is kept
     // (main frame) or dropped (a subframe's card).
@@ -171,10 +226,13 @@ class PdfThrottle : public blink::URLLoaderThrottle {
         new_client.BindNewPipeAndPassReceiver();
     mojo::ScopedDataPipeProducerHandle producer;
     mojo::ScopedDataPipeConsumerHandle body;
-    CHECK_EQ(mojo::CreateDataPipe(payload.size(), producer, body),
-             MOJO_RESULT_OK);
-    CHECK_EQ(producer->WriteAllData(base::as_byte_span(payload)),
-             MOJO_RESULT_OK);
+    if (mojo::CreateDataPipe(payload.size(), producer, body) !=
+            MOJO_RESULT_OK ||
+        producer->WriteAllData(base::as_byte_span(payload)) != MOJO_RESULT_OK) {
+      delegate_->CancelWithError(net::ERR_INSUFFICIENT_RESOURCES,
+                                 "Failed to allocate PDF placeholder pipe");
+      return;
+    }
     network::URLLoaderCompletionStatus status(net::OK);
     status.decoded_body_length = base::ByteSize(payload.size());
     new_client->OnComplete(status);
@@ -234,7 +292,7 @@ std::unique_ptr<blink::URLLoaderThrottle> MaybeCreatePdfThrottle(
 // The file, on a sequence that may block.
 class PdfSaver::File {
  public:
-  explicit File(const base::FilePath& path) {
+  File(const base::FilePath& path, const GURL& url) : path_(path), url_(url) {
     if (base::CreateDirectory(path.DirName())) {
       file_.Initialize(path,
                        base::File::FLAG_CREATE_ALWAYS | base::File::FLAG_WRITE);
@@ -251,13 +309,27 @@ class PdfSaver::File {
     }
   }
 
-  // Whether everything was written.
-  bool Close() {
+  // Closes the file, applies mandatory macOS com.apple.quarantine xattr before
+  // reporting completion, and deletes partial/unquarantined files fail-closed.
+  bool Close(bool keep_file) {
     file_.Close();
-    return ok_;
+    if (!keep_file || !ok_) {
+      base::DeleteFile(path_);
+      return false;
+    }
+    if (!QuarantineFileMac(path_, url_, GURL())) {
+      LOG(ERROR) << "NotolibraEngine: failing closed on PDF quarantine: "
+                 << path_;
+      base::DeleteFile(path_);
+      ok_ = false;
+      return false;
+    }
+    return true;
   }
 
  private:
+  base::FilePath path_;
+  GURL url_;
   base::File file_;
   bool ok_ = false;
 };
@@ -278,7 +350,8 @@ PdfSaver::PdfSaver(uint64_t id,
       file_(base::ThreadPool::CreateSequencedTaskRunner(
                 {base::MayBlock(), base::TaskPriority::USER_VISIBLE,
                  base::TaskShutdownBehavior::SKIP_ON_SHUTDOWN}),
-            path) {
+            path,
+            url) {
   if (loader) {
     loader_.Bind(std::move(loader));
   }
@@ -321,13 +394,38 @@ void PdfSaver::OnDataAvailable(base::span<const uint8_t> data) {
   if (finishing_) {
     return;
   }
-  received_ += static_cast<int64_t>(data.size());
+  const size_t chunk = data.size();
+  if (chunk > static_cast<size_t>(kMaxPdfBytes) ||
+      received_ > kMaxPdfBytes - static_cast<int64_t>(chunk)) {
+    LOG(WARNING) << "NotolibraEngine: PDF exceeded " << kMaxPdfBytes
+                 << " bytes limit; cancelling " << url_;
+    Finish(NE_DOWNLOAD_INTERRUPTED);
+    return;
+  }
+  if (in_flight_bytes_ > kMaxPdfInFlightBytes - static_cast<int64_t>(chunk)) {
+    LOG(WARNING) << "NotolibraEngine: PDF in-flight buffer limit exceeded; "
+                    "cancelling "
+                 << url_;
+    Finish(NE_DOWNLOAD_INTERRUPTED);
+    return;
+  }
+  received_ += static_cast<int64_t>(chunk);
+  in_flight_bytes_ += static_cast<int64_t>(chunk);
   file_.AsyncCall(&File::Write)
-      .WithArgs(std::vector<uint8_t>(data.begin(), data.end()));
+      .WithArgs(std::vector<uint8_t>(data.begin(), data.end()))
+      .Then(base::BindOnce(&PdfSaver::OnChunkWritten,
+                           weak_factory_.GetWeakPtr(), chunk));
   const base::TimeTicks now = base::TimeTicks::Now();
   if (now - last_progress_ >= kProgressInterval) {
     last_progress_ = now;
     notify_.Run(*this, NE_PDF_PROGRESS);
+  }
+}
+
+void PdfSaver::OnChunkWritten(size_t chunk_bytes) {
+  in_flight_bytes_ -= static_cast<int64_t>(chunk_bytes);
+  if (in_flight_bytes_ < 0) {
+    in_flight_bytes_ = 0;
   }
 }
 
@@ -349,9 +447,12 @@ void PdfSaver::Finish(int32_t state) {
   drainer_.reset();
   client_.reset();
   loader_.reset();
-  // Reported once everything queued is on disk.
-  file_.AsyncCall(&File::Close).Then(
-      base::BindOnce(&PdfSaver::Closed, weak_factory_.GetWeakPtr(), state));
+  const bool keep_file = (state == NE_DOWNLOAD_COMPLETE);
+  // Reported once everything queued is on disk and quarantined.
+  file_.AsyncCall(&File::Close)
+      .WithArgs(keep_file)
+      .Then(
+          base::BindOnce(&PdfSaver::Closed, weak_factory_.GetWeakPtr(), state));
 }
 
 void PdfSaver::Closed(int32_t state, bool written) {

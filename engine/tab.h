@@ -14,12 +14,15 @@
 
 #include <IOSurface/IOSurface.h>
 
+#include <deque>
 #include <map>
 #include <memory>
 #include <optional>
 #include <string>
+#include <vector>
 
 #include "base/apple/scoped_cftyperef.h"
+#include "base/apple/scoped_mach_port.h"
 #include "base/functional/callback_helpers.h"
 #include "base/memory/raw_ptr.h"
 #include "base/memory/weak_ptr.h"
@@ -30,6 +33,8 @@
 #include "content/public/browser/file_select_listener.h"
 #include "content/public/browser/global_routing_id.h"
 #include "content/public/browser/javascript_dialog_manager.h"
+#include "content/public/browser/media_stream_request.h"
+#include "content/public/browser/permission_result.h"
 #include "third_party/blink/public/mojom/choosers/file_chooser.mojom.h"
 #include "third_party/blink/public/mojom/favicon/favicon_url.mojom.h"
 #include "content/public/browser/web_contents_delegate.h"
@@ -85,6 +90,8 @@ class Tab : public content::WebContentsDelegate,
   void SetSurfaceColor(uint32_t argb);
   void SetViewSize(double width, double height, double scale_factor);
   void ReleaseFrame(uint64_t frame_id);
+  void SetCapture(bool enabled);
+  void Snapshot(int32_t step, ne_snapshot_fn done, void* user_data);
   void SetVisible(bool visible);
   void SetFocus(bool focused);
   void SendInput(const ne_input_event& event);
@@ -141,6 +148,7 @@ class Tab : public content::WebContentsDelegate,
   void NotifyTextInputState(int32_t type, uint32_t flags);
   void NotifyImeCancel();
   void NotifyTooltip(const std::string& text);
+  void NotifyBackgroundColor(uint32_t color);
   // `bridge`'s widget is gone; the bridge is deleted soon.
   void ViewBridgeGone(ViewBridge* bridge);
 
@@ -178,6 +186,16 @@ class Tab : public content::WebContentsDelegate,
   void RunFileChooser(content::RenderFrameHost* render_frame_host,
                       scoped_refptr<content::FileSelectListener> listener,
                       const blink::mojom::FileChooserParams& params) override;
+  void RequestMediaAccessPermission(
+      content::WebContents* web_contents,
+      const content::MediaStreamRequest& request,
+      content::MediaResponseCallback callback) override;
+  bool CheckMediaAccessPermission(
+      content::RenderFrameHost* render_frame_host,
+      const url::Origin& security_origin,
+      blink::mojom::MediaStreamType type) override;
+  void RequestKeyboardLock(content::WebContents* web_contents,
+                           bool esc_key_locked) override;
   bool HandleContextMenu(content::RenderFrameHost& render_frame_host,
                          const content::ContextMenuParams& params) override;
   // Element fullscreen (a video's fullscreen button) fills the page's own
@@ -197,6 +215,7 @@ class Tab : public content::WebContentsDelegate,
   void RenderFrameHostChanged(content::RenderFrameHost* old_host,
                               content::RenderFrameHost* new_host) override;
   void PrimaryPageChanged(content::Page& page) override;
+  void DidGetUserInteraction(const blink::WebInputEvent& event) override;
   void OnFirstContentfulPaintInPrimaryMainFrame(
       base::TimeTicks presentation_time) override;
   void PrimaryMainFrameRenderProcessGone(
@@ -212,6 +231,7 @@ class Tab : public content::WebContentsDelegate,
   void DidFinishLoad(content::RenderFrameHost* render_frame_host,
                      const GURL& validated_url) override;
   void OnBackgroundColorChanged() override;
+  void DidChangeVisibleSecurityState() override;
   void DidUpdateFaviconURL(
       content::RenderFrameHost* render_frame_host,
       const std::vector<blink::mojom::FaviconURLPtr>& candidates,
@@ -240,8 +260,10 @@ class Tab : public content::WebContentsDelegate,
                      bool reset_state) override;
 
   // A frame of the page's compositor output from its view bridge: with
-  // remote Core Animation off, one IOSurface per display frame, shown by the
-  // app with no copy as soon as the GPU process has drawn it.
+  // remote Core Animation on (default), a remote CAContext id hosted by the
+  // app's CALayerHost; with `--notolibra-frame-source=iosurface`, one
+  // IOSurface per display frame.
+  void OnRemoteLayerFrame(gfx::CALayerParams params);
   void OnCompositorFrame(const gfx::CALayerParams& params);
 
   // viz::mojom::FrameSinkVideoConsumer:
@@ -257,6 +279,18 @@ class Tab : public content::WebContentsDelegate,
   void OnStopped() override {}
   void OnLog(const std::string& message) override;
 
+  base::WeakPtr<Tab> GetWeakPtr() { return weak_factory_.GetWeakPtr(); }
+  bool can_launch_external_protocol() const {
+    return can_launch_external_protocol_;
+  }
+  void ConsumeExternalProtocolAllowance() {
+    can_launch_external_protocol_ = false;
+  }
+  bool external_protocol_pending() const { return external_protocol_pending_; }
+  void SetExternalProtocolPending(bool pending) {
+    external_protocol_pending_ = pending;
+  }
+
  private:
   // Offers `new_handle`, a page opened from this one, to the app as a new
   // tab (NE_UI_NEW_TAB); the app adopts it or it closes.
@@ -269,10 +303,11 @@ class Tab : public content::WebContentsDelegate,
     mojo::Remote<viz::mojom::FrameSinkVideoConsumerFrameCallbacks> callbacks;
   };
 
-  // Whether frames come from the compositor's output (remote Core
-  // Animation off) rather than Viz's capturer.
-  static bool FramesFromCompositor();
+  // Whether frames come from Viz's video capturer (`--notolibra-frame-source=capture`
+  // or per-tab `ne_tab_set_capture(true)`).
+  bool NeedsVideoCapturer() const;
   // Hands the app the compositor's last frame again (a new presenter).
+  void PresentRemoteLayerFrame(base::TimeTicks produced);
   void PresentCompositorFrame(base::TimeTicks produced);
   void Deliver(HeldFrame frame,
                const gfx::Rect& content_rect,
@@ -283,6 +318,14 @@ class Tab : public content::WebContentsDelegate,
   // swap it) and a presenter is set.
   // Shared by both constructors.
   void Init();
+  void OnMediaPermissionsResult(
+      const content::MediaStreamRequest& request,
+      content::MediaResponseCallback callback,
+      const std::vector<content::PermissionResult>& results);
+  void CompleteMediaAccessRequest(const content::MediaStreamRequest& request,
+                                  content::MediaResponseCallback callback,
+                                  bool audio_os_checked,
+                                  bool video_os_checked);
   void RunContextCommand(int command,
                          content::GlobalRenderFrameHostId frame,
                          const content::ContextMenuParams& params);
@@ -294,6 +337,7 @@ class Tab : public content::WebContentsDelegate,
   void EnsureCapture();
   void ApplySize();
   void NotifyNavigationState();
+  void NotifySecurityState();
   void NotifyLoadEvent(content::RenderFrameHost* frame,
                        ne_load_event_kind kind,
                        const GURL& url);
@@ -339,6 +383,8 @@ class Tab : public content::WebContentsDelegate,
   const uint64_t id_;
   std::unique_ptr<content::WebContents> web_contents_;
   bool fullscreen_ = false;
+  bool visible_ = true;
+  bool capture_requested_ = false;
   ne_presenter presenter_ = {};
   bool has_presenter_ = false;
   gfx::Size size_{800, 600};
@@ -351,6 +397,9 @@ class Tab : public content::WebContentsDelegate,
   uint64_t next_frame_id_ = 1;
   std::map<uint64_t, HeldFrame> held_frames_;
   // The compositor's last frame, for a presenter set later.
+  uint32_t last_remote_context_id_ = 0;
+  uint32_t last_delivered_context_id_ = 0;
+  std::deque<base::apple::ScopedMachSendRight> ca_context_fence_ports_;
   base::apple::ScopedCFTypeRef<IOSurfaceRef> last_output_;
   gfx::Size last_output_size_;
   float last_output_scale_ = 2.f;
@@ -398,6 +447,14 @@ class Tab : public content::WebContentsDelegate,
   // Whether the app consumed the console message the observer saw last; the
   // delegate's DidAddMessageToConsole, called right after, returns it.
   bool console_consumed_ = false;
+  // External-protocol anti-flood state: reset on browser-initiated primary
+  // navigation or user interaction (never renderer-initiated navigations).
+  bool can_launch_external_protocol_ = true;
+  bool external_protocol_pending_ = false;
+  // True only when the current primary main document is a browser-initiated
+  // about:blank (so SetSurfaceColor does not mutate renderer-opened popups).
+  bool is_browser_blank_ = false;
+  int js_dialog_count_ = 0;
 
   base::WeakPtrFactory<Tab> weak_factory_{this};
 };

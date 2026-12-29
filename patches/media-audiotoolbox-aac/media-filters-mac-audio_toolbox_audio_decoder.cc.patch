@@ -14,18 +14,20 @@ documentation; Vivaldi's LGPL audiotoolboxdec.c was not used. BSD-3, like
 the file it patches. No upstream bug.
 
 diff --git a/media/filters/mac/audio_toolbox_audio_decoder.cc b/media/filters/mac/audio_toolbox_audio_decoder.cc
-index 03c8cf1b0e..505ce20f2c 100644
+index 03c8cf1b0e..95d95da727 100644
 --- a/media/filters/mac/audio_toolbox_audio_decoder.cc
 +++ b/media/filters/mac/audio_toolbox_audio_decoder.cc
-@@ -6,6 +6,7 @@
+@@ -5,7 +5,9 @@
+ #include "media/filters/mac/audio_toolbox_audio_decoder.h"
  
  #include <algorithm>
++#include <cmath>
  #include <optional>
 +#include <vector>
  
  #include "base/apple/osstatus_logging.h"
  #include "base/auto_reset.h"
-@@ -25,6 +26,7 @@
+@@ -25,6 +27,7 @@
  #include "media/base/status.h"
  #include "media/base/timestamp_constants.h"
  #include "media/formats/mp4/es_descriptor.h"
@@ -33,7 +35,7 @@ index 03c8cf1b0e..505ce20f2c 100644
  #include "media/media_buildflags.h"
  
  namespace media {
-@@ -40,13 +42,105 @@ bool CanUseAudioToolbox(const AudioDecoderConfig& config) {
+@@ -40,13 +43,105 @@ bool CanUseAudioToolbox(const AudioDecoderConfig& config) {
      return true;
    }
  #endif
@@ -142,7 +144,7 @@ index 03c8cf1b0e..505ce20f2c 100644
    AudioStreamPacketDescription packet = {};
  };
  
-@@ -65,13 +159,14 @@ OSStatus ProvideInputCallback(AudioConverterRef decoder,
+@@ -65,13 +160,14 @@ OSStatus ProvideInputCallback(AudioConverterRef decoder,
      return kNoMoreDataError;
    }
  
@@ -160,7 +162,7 @@ index 03c8cf1b0e..505ce20f2c 100644
  
    if (packets)
      *packets = &input_data->packet;
-@@ -115,8 +210,7 @@ void AudioToolboxAudioDecoder::Initialize(const AudioDecoderConfig& config,
+@@ -115,8 +211,7 @@ void AudioToolboxAudioDecoder::Initialize(const AudioDecoderConfig& config,
                                            const OutputCB& output_cb,
                                            const WaitingCB& waiting_cb) {
    if (!CanUseAudioToolbox(config)) {
@@ -170,7 +172,7 @@ index 03c8cf1b0e..505ce20f2c 100644
      std::move(init_cb).Run(DecoderStatus::Codes::kUnsupportedCodec);
      return;
    }
-@@ -171,7 +265,8 @@ void AudioToolboxAudioDecoder::Decode(scoped_refptr<DecoderBuffer> buffer,
+@@ -171,7 +266,8 @@ void AudioToolboxAudioDecoder::Decode(scoped_refptr<DecoderBuffer> buffer,
        return;
      }
      last_input_timestamp_ = buffer->timestamp();
@@ -180,7 +182,7 @@ index 03c8cf1b0e..505ce20f2c 100644
    }
  
    // Must be filled in each time in case AudioConverterFillComplexBuffer()
-@@ -272,10 +367,22 @@ bool AudioToolboxAudioDecoder::CreateDecoder(const AudioDecoderConfig& config) {
+@@ -272,10 +368,22 @@ bool AudioToolboxAudioDecoder::CreateDecoder(const AudioDecoderConfig& config) {
  
    switch (config.codec()) {
      case AudioCodec::kAAC: {
@@ -207,7 +209,7 @@ index 03c8cf1b0e..505ce20f2c 100644
  
        // Have macOS fill in the rest of the input_format for us.
        UInt32 format_size = sizeof(input_format);
-@@ -287,6 +394,12 @@ bool AudioToolboxAudioDecoder::CreateDecoder(const AudioDecoderConfig& config) {
+@@ -287,6 +395,27 @@ bool AudioToolboxAudioDecoder::CreateDecoder(const AudioDecoderConfig& config) {
              << "AudioFormatGetProperty() failed";
          return false;
        }
@@ -217,10 +219,25 @@ index 03c8cf1b0e..505ce20f2c 100644
 +      if (!is_xhe_aac) {
 +        SelectBestAacLayer(magic_cookie, &input_format);
 +      }
++      if (input_format.mChannelsPerFrame < 1 ||
++          input_format.mChannelsPerFrame >
++              static_cast<UInt32>(limits::kMaxChannels) ||
++          input_format.mFramesPerPacket < 1 ||
++          input_format.mFramesPerPacket > 8192 ||
++          !std::isfinite(input_format.mSampleRate) ||
++          input_format.mSampleRate < limits::kMinSampleRate ||
++          input_format.mSampleRate > limits::kMaxSampleRate) {
++        MEDIA_LOG(ERROR, media_log_)
++            << "Invalid AAC ASBD after format selection: channels="
++            << input_format.mChannelsPerFrame
++            << " frames_per_packet=" << input_format.mFramesPerPacket
++            << " sample_rate=" << input_format.mSampleRate;
++        return false;
++      }
        break;
      }
  #if BUILDFLAG(ENABLE_PLATFORM_AC3_EAC3_AUDIO)
-@@ -424,7 +537,10 @@ bool AudioToolboxAudioDecoder::CreateDecoder(const AudioDecoderConfig& config) {
+@@ -424,7 +553,10 @@ bool AudioToolboxAudioDecoder::CreateDecoder(const AudioDecoderConfig& config) {
            << "AudioConverterSetProperty() failed";
        return false;
      }

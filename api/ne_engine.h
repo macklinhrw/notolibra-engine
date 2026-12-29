@@ -58,7 +58,7 @@ extern "C" {
  *  - certificate error: accept (proceed);
  *  - download: accept, paths[0] (where to save);
  *  - new tab: accept (adopt request.new_tab). */
-#define NE_API_VERSION 1
+#define NE_API_VERSION 3
 
 /* ------------------------------------------------------------------------ */
 /* Basic types                                                               */
@@ -96,6 +96,9 @@ NE_EXPORT int32_t ne_api_version(void);
 /* The Chromium version the engine was built from, e.g. "156.0.8078.36". */
 NE_EXPORT const char* ne_chromium_version(void);
 
+/* Nonzero only when Chromium was compiled with OFFICIAL_BUILD. */
+NE_EXPORT int32_t ne_is_official_build(void);
+
 /* ------------------------------------------------------------------------ */
 /* App: initialisation, run loop, termination (plan.md §2.4)                 */
 
@@ -113,6 +116,9 @@ typedef struct ne_app_config {
    * download like any other file, and frames showing one stay as they
    * were. (A config without this field is accepted: no PDF handling.) */
   ne_string_view pdf_directory;
+  /* Phase 1 security: optional macOS Keychain account name paired with
+   * keychain_service. Omitted or empty defaults to "Notolibra Engine". */
+  ne_string_view keychain_account;
 } ne_app_config;
 
 /* Starts ContentMainRunner and BrowserMainRunner on the main thread. Call from
@@ -155,9 +161,22 @@ typedef void (*ne_profile_open_fn)(void* user_data, ne_status status,
                                    ne_profile* profile);
 
 /* Opens (creating if needed) the profile at `relative_path` under
- * user_data_dir. Asynchronous: profiles load on Chromium's threads. */
+ * user_data_dir, or an isolated off-the-record (in-memory) profile when
+ * `relative_path` is empty (or ":memory:"). Asynchronous: profiles load on
+ * Chromium's threads. */
 NE_EXPORT void ne_profile_open(ne_app* app, ne_string_view relative_path,
                                ne_profile_open_fn done, void* user_data);
+
+/* Opens a fresh in-memory profile synchronously on the UI thread.
+ * Null on failure. Close windows and tabs before closing the profile. */
+NE_EXPORT ne_profile* ne_profile_private(ne_app* app);
+
+/* Submit a Google-signed CRLSet component on the UI thread (null and size
+ * zero reload the cache). Copies up to 4 MiB. Completion reports the new
+ * sequence or zero if invalid, stale or unchanged. No callbacks after exit. */
+typedef void (*ne_crlset_fn)(uint32_t sequence);
+NE_EXPORT void ne_app_update_crlset(ne_app* app, const uint8_t* data,
+                                      size_t size, ne_crlset_fn done);
 
 NE_EXPORT void ne_profile_close(ne_profile* profile);
 
@@ -258,6 +277,7 @@ typedef enum ne_surface_kind {
   NE_SURFACE_IOSURFACE = 1,           /* macOS: IOSurfaceRef */
   NE_SURFACE_DXGI_HANDLE = 2,         /* Windows: shared NT handle */
   NE_SURFACE_DMABUF = 3,              /* Linux: dma-buf fd */
+  NE_SURFACE_CA_CONTEXT = 4,          /* macOS: CAContextID cast to void* (uintptr_t) */
 } ne_surface_kind;
 
 typedef struct ne_frame {
@@ -619,6 +639,16 @@ typedef struct ne_pdf_event {
   ne_string_view file_name;           /* its name (Content-Disposition, else the URL), ending in .pdf */
 } ne_pdf_event;
 
+/* Phase 1 security: visible TLS / mixed-content state of a tab's page
+ * (ne_ui_delegate.on_security_state). */
+typedef enum ne_security_state {
+  NE_SECURITY_UNKNOWN = 0,
+  NE_SECURITY_HTTP = 1,                  /* non-HTTPS network page */
+  NE_SECURITY_SECURE = 2,                /* valid HTTPS, no mixed content or cert override */
+  NE_SECURITY_MIXED_CONTENT = 3,         /* HTTPS with passive or active mixed content */
+  NE_SECURITY_CERT_ERROR_OVERRIDDEN = 4, /* HTTPS with user-bypassed certificate error */
+} ne_security_state;
+
 typedef struct ne_ui_delegate {
   size_t size;
   void* user_data;
@@ -654,6 +684,10 @@ typedef struct ne_ui_delegate {
   void (*on_renderer_gone)(void* user_data, ne_tab* tab, int32_t reason);
   /* Phase 1: a PDF the tab's main frame opened (ne_pdf_event; see there). */
   void (*on_pdf)(void* user_data, ne_tab* tab, const ne_pdf_event* event);
+  /* Phase 1 security: TLS / mixed-content security state of the visible page
+   * (ne_security_state, plus Chromium net::CertStatus bitmask). */
+  void (*on_security_state)(void* user_data, ne_tab* tab,
+                            int32_t security_state, uint32_t cert_status);
 } ne_ui_delegate;
 
 /* Phase 1: on_load_event's kinds. */
@@ -740,9 +774,9 @@ typedef struct ne_filter_response {
   size_t body_size;
 } ne_filter_response;
 
-/* Decides each subresource and subframe request. Top-level pages are never
- * filtered. Called on the engine's IO thread, NOT the main thread: it must
- * be fast and thread-safe. Null removes the filter. */
+/* Subresources run on the IO thread. Navigation and download checks use
+ * "document" on the UI thread with tab_id 0 and accept only allow/block.
+ * Must be fast, thread-safe and non-reentrant. Null removes the filter. */
 typedef int32_t (*ne_request_filter_fn)(void* user_data,
                                         const ne_request_info* request,
                                         ne_filter_response* out_response);
@@ -903,6 +937,35 @@ NE_EXPORT void ne_profile_import_local_storage(ne_profile* profile,
                                                size_t count, bool overwrite,
                                                ne_storage_import_fn done,
                                                void* user_data);
+
+typedef void (*ne_clear_data_fn)(void* user_data, ne_status status,
+                                 uint64_t cookies_deleted);
+
+/* Deletes cookies matching any of `origins` (their host and registrable
+ * domain, across all cookie partitions) and clears site storage
+ * (LocalStorage, IndexedDB, Cache Storage, Service Workers, File Systems)
+ * for each origin, then flushes the cookie store and calls `done`. */
+NE_EXPORT void ne_profile_clear_site_data(ne_profile* profile,
+                                          const ne_string_view* origins,
+                                          size_t count,
+                                          ne_clear_data_fn done,
+                                          void* user_data);
+
+/* Phase 1: per-tab pixel capture and on-demand snapshots (for Remote Core
+ * Animation / CALayerHost mode). */
+
+/* Opts a single tab into per-frame IOSurface delivery (e.g. captured WebViews)
+ * even when the engine uses Remote Core Animation (CALayerHost) by default. */
+NE_EXPORT void ne_tab_set_capture(ne_tab* tab, bool enabled);
+
+/* Asynchronous BGRA pixel snapshot of the tab's current frame (always runs on
+ * the main thread, exactly once). `bgra` is valid for the duration of `done`.
+ * `step` >= 1 downscales each dimension by `step`. */
+typedef void (*ne_snapshot_fn)(void* user_data, ne_status status,
+                               const uint8_t* bgra, int32_t width,
+                               int32_t height, double scale_factor);
+NE_EXPORT void ne_tab_snapshot(ne_tab* tab, int32_t step,
+                               ne_snapshot_fn done, void* user_data);
 
 #ifdef __cplusplus
 }  /* extern "C" */

@@ -1,7 +1,7 @@
 FFmpeg is its own shared library in every build (is_component_ffmpeg, so it can be swapped under the LGPL). In non-component builds Chromium adds no rpath, so build-time tools that link it (v8_context_snapshot_generator) fail to start: 'Library not loaded: @rpath/libffmpeg.dylib'. Adds the component build's rpaths whenever FFmpeg is shared. No upstream bug.
 
 diff --git a/build/config/mac/BUILD.gn b/build/config/mac/BUILD.gn
-index 7114fd817a..68166eaaef 100644
+index 7114fd817a..33d4dd312f 100644
 --- a/build/config/mac/BUILD.gn
 +++ b/build/config/mac/BUILD.gn
 @@ -9,6 +9,7 @@ import("//build/config/mac/mac_sdk.gni")
@@ -12,15 +12,16 @@ index 7114fd817a..68166eaaef 100644
  
  # This is included by reference in the //build/config/compiler config that
  # is applied to all targets. It is here to separate out the logic.
-@@ -69,7 +70,10 @@ config("runtime_library") {
- config("mac_dynamic_flags") {
-   ldflags = [ "-Wl,-ObjC" ]  # Always load Objective-C categories and classes.
+@@ -87,6 +88,12 @@ config("mac_dynamic_flags") {
+                        get_label_info(":mac_dynamic_flags", "root_out_dir"),
+                        root_build_dir) ]
+     }
++  } else if (is_component_ffmpeg) {
++    # Notolibra: FFmpeg is a shared library in non-component builds (LGPL).
++    # Unbundled build tools (e.g. v8_context_snapshot_generator) need
++    # @loader_path/. to load sibling libffmpeg.dylib; do not emit the
++    # @loader_path/../../.. escape-hatch rpath on non-component binaries.
++    ldflags += [ "-Wl,-rpath,@loader_path/." ]
+   }
+ }
  
--  if (is_component_build) {
-+  # Notolibra: FFmpeg can be a shared library in a non-component build
-+  # (is_component_ffmpeg, for the LGPL), which binaries such as
-+  # v8_context_snapshot_generator then load from beside them.
-+  if (is_component_build || is_component_ffmpeg) {
-     ldflags += [
-       # Path for loading shared libraries for unbundled binaries.
-       "-Wl,-rpath,@loader_path/.",

@@ -2,7 +2,7 @@ Reason: see render_widget_host_view_mac.h: SetEmbedderNSView. Refuses once the
 view shut down or when an app shim hosts it. No upstream bug.
 
 diff --git a/content/browser/renderer_host/render_widget_host_view_mac.mm b/content/browser/renderer_host/render_widget_host_view_mac.mm
-index f99512647a..07021347db 100644
+index f99512647a..01e198b551 100644
 --- a/content/browser/renderer_host/render_widget_host_view_mac.mm
 +++ b/content/browser/renderer_host/render_widget_host_view_mac.mm
 @@ -314,6 +314,23 @@ void SendVisibleTimeRequestToDelegatedFrameHost(
@@ -29,3 +29,14 @@ index f99512647a..07021347db 100644
  void RenderWidgetHostViewMac::MigrateNSViewBridge(
      remote_cocoa::mojom::Application* remote_cocoa_application,
      uint64_t parent_ns_view_id) {
+@@ -978,6 +995,10 @@ void SendVisibleTimeRequestToDelegatedFrameHost(
+   }
+ 
+   // Destroy the local and remote bridges to the NSView.
++  if (ns_view_ && ns_view_ != in_process_ns_view_bridge_.get() &&
++      (!remote_ns_view_.is_bound() || ns_view_ != remote_ns_view_.get())) {
++    ns_view_->Destroy();
++  }
+   ns_view_ = nullptr;
+   in_process_ns_view_bridge_.reset();
+   remote_ns_view_client_receiver_.reset();

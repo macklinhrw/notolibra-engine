@@ -15,15 +15,13 @@
 
 #include "ne_engine.h"
 
-namespace content {
-class BrowserContext;
-}
-
 namespace notolibra {
+
+class BrowserContext;
 
 // Copies `cookies` at once; `done` runs on the UI thread after the cookie
 // store has flushed.
-void ImportCookies(content::BrowserContext* context,
+void ImportCookies(BrowserContext* context,
                    const ne_cookie* cookies,
                    size_t count,
                    ne_cookie_import_fn done,
@@ -31,12 +29,21 @@ void ImportCookies(content::BrowserContext* context,
 
 // Copies `origins` at once; `done` runs on the UI thread after local storage
 // has flushed.
-void ImportLocalStorage(content::BrowserContext* context,
+void ImportLocalStorage(BrowserContext* context,
                         const ne_storage_origin* origins,
                         size_t count,
                         bool overwrite,
                         ne_storage_import_fn done,
                         void* user_data);
+
+// Deletes cookies for each origin's host and registrable domain (across all
+// partitions) and clears site storage for each origin, then flushes the cookie
+// store and runs `done` on the UI thread.
+void ClearSiteData(BrowserContext* context,
+                   const ne_string_view* origins,
+                   size_t count,
+                   ne_clear_data_fn done,
+                   void* user_data);
 
 }  // namespace notolibra
 

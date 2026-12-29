@@ -8,8 +8,11 @@
 
 #include "base/functional/bind.h"
 #include "base/no_destructor.h"
+#include "content/public/common/url_constants.h"
 #include "content/public/renderer/render_frame.h"
+#include "notolibra/engine/renderer/chrome_bindings.h"
 #include "third_party/blink/public/common/associated_interfaces/associated_interface_registry.h"
+#include "third_party/blink/public/platform/web_security_origin.h"
 #include "third_party/blink/public/platform/web_string.h"
 #include "third_party/blink/public/web/web_document.h"
 #include "third_party/blink/public/web/web_local_frame.h"
@@ -71,6 +74,20 @@ void FrameAgent::DidCreateScriptContext(v8::Local<v8::Context> context,
   if (world_id != 0) {
     return;
   }
+  blink::WebLocalFrame* frame = render_frame()->GetWebFrame();
+  const GURL url = frame->GetDocument().Url();
+  // Never inject document_start scripts or window.chrome bindings into
+  // privileged WebUI / DevTools frames.
+  if (url.SchemeIs(content::kChromeUIScheme) ||
+      url.SchemeIs(content::kChromeUIUntrustedScheme) ||
+      url.SchemeIs(content::kChromeDevToolsScheme)) {
+    has_pending_ = false;
+    pending_.clear();
+    return;
+  }
+  if (url.SchemeIsHTTPOrHTTPS() && !frame->GetSecurityOrigin().IsOpaque()) {
+    InstallChromeBindings(context);
+  }
   if (has_pending_) {
     has_pending_ = false;
     std::string script;
@@ -80,8 +97,6 @@ void FrameAgent::DidCreateScriptContext(v8::Local<v8::Context> context,
   }
   // A frame its parent's document made without navigating (about:blank,
   // or the initial empty document): its parent's script for such frames.
-  blink::WebLocalFrame* frame = render_frame()->GetWebFrame();
-  GURL url = frame->GetDocument().Url();
   if (!url.is_empty() && !url.IsAboutBlank()) {
     return;
   }

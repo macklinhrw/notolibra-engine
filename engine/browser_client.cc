@@ -3,35 +3,66 @@
 
 #include "notolibra/engine/browser_client.h"
 
-#include "base/path_service.h"
-#include "components/embedder_support/user_agent_utils.h"
-#include "content/public/common/content_paths.h"
+#include <algorithm>
+#include <iterator>
+#include <utility>
+
+#include "base/apple/foundation_util.h"
+#include "base/command_line.h"
+#include "base/compiler_specific.h"
+#include "base/containers/span.h"
 #include "base/functional/bind.h"
+#include "base/functional/callback_helpers.h"
+#include "base/path_service.h"
 #include "base/strings/utf_string_conversions.h"
 #include "base/task/sequenced_task_runner.h"
+#include "components/certificate_transparency/ct_known_logs.h"
+#include "components/embedder_support/user_agent_utils.h"
 #include "components/os_crypt/async/browser/keychain_key_provider.h"
 #include "components/os_crypt/async/browser/os_crypt_async.h"
 #include "components/os_crypt/common/keychain_password_mac.h"
 #include "content/public/browser/certificate_request_result_type.h"
 #include "content/public/browser/network_quality_observer_factory.h"
 #include "content/public/browser/network_service_instance.h"
+#include "content/public/browser/render_frame_host.h"
+#include "content/public/browser/service_worker_version_base_info.h"
 #include "content/public/browser/web_contents.h"
+#include "content/public/common/content_paths.h"
+#include "crypto/sha2.h"
+#include "media/mojo/mojom/speech_recognition.mojom.h"
+#include "media/mojo/mojom/speech_recognizer.mojom.h"
+#include "mojo/public/cpp/bindings/binder_map.h"
+#include "mojo/public/cpp/bindings/pending_receiver.h"
+#include "mojo/public/cpp/bindings/self_owned_receiver.h"
 #include "net/base/auth.h"
 #include "net/base/net_errors.h"
+#include "net/cert/cert_status_flags.h"
 #include "net/ssl/ssl_info.h"
 #include "notolibra/engine/browser_context.h"
+#include "notolibra/engine/engine.h"
+#include "notolibra/engine/external_protocol.h"
 #include "notolibra/engine/languages.h"
 #include "notolibra/engine/pdf.h"
 #include "notolibra/engine/request_filter.h"
 #include "notolibra/engine/system_drag.h"
 #include "notolibra/engine/tab.h"
+#include "services/cert_verifier/public/mojom/cert_verifier_service_factory.mojom.h"
 #include "services/network/public/cpp/cookie_encryption_provider_impl.h"
 #include "services/network/public/cpp/network_quality_tracker.h"
-#include "url/origin.h"
-#include "notolibra/engine/engine.h"
+#include "services/network/public/cpp/network_service_buildflags.h"
+#include "services/network/public/mojom/ct_log_info.mojom.h"
 #include "services/network/public/mojom/network_context.mojom.h"
+#include "services/network/public/mojom/network_service.mojom.h"
+#include "url/origin.h"
 #include "third_party/blink/public/common/renderer_preferences/renderer_preferences.h"
 #include "third_party/blink/public/common/user_agent/user_agent_metadata.h"
+#include "third_party/blink/public/mojom/badging/badging.mojom.h"
+#include "third_party/blink/public/mojom/digital_goods/digital_goods.mojom.h"
+#include "third_party/blink/public/mojom/facilitated_payments/payment_link_handler.mojom.h"
+#include "third_party/blink/public/mojom/persistent_renderer_prefs.mojom.h"
+#include "third_party/blink/public/mojom/printing/web_printing.mojom.h"
+#include "third_party/blink/public/mojom/subapps/sub_apps_service.mojom.h"
+#include "third_party/blink/public/mojom/webshare/webshare.mojom.h"
 #include "ui/display/screen.h"
 
 namespace notolibra {
@@ -51,7 +82,9 @@ int BrowserMainParts::PreMainMessageLoopRun() {
   Engine* engine = GetEngine();
   if (!engine->keychain_service.empty()) {
     KeychainPassword::GetServiceName() = engine->keychain_service;
-    KeychainPassword::GetAccountName() = "Notolibra Engine";
+    KeychainPassword::GetAccountName() = engine->keychain_account.empty()
+                                             ? "Notolibra Engine"
+                                             : engine->keychain_account;
   }
   std::vector<std::pair<os_crypt_async::OSCryptAsync::Precedence,
                         std::unique_ptr<os_crypt_async::KeyProvider>>>
@@ -68,8 +101,9 @@ int BrowserMainParts::PreMainMessageLoopRun() {
   network_quality_observer_ =
       content::CreateNetworkQualityObserver(network_quality_tracker_.get());
   base::FilePath dir = GetEngine()->user_data_dir.Append("Default");
-  browser_context_ =
-      std::make_unique<BrowserContext>(dir, network_quality_tracker_.get());
+  browser_context_ = std::make_unique<BrowserContext>(
+      dir, /*off_the_record=*/false, network_quality_tracker_.get(),
+      engine->initial_permissions_json);
   return 0;
 }
 
@@ -117,6 +151,71 @@ void BrowserClient::UpdateRendererPreferencesForWorker(
   out_prefs->accept_languages = AcceptLanguages();
 }
 
+namespace {
+
+#if BUILDFLAG(IS_CT_SUPPORTED)
+network::mojom::CTLogInfo::LogType ToMojoCTLogType(
+    certificate_transparency::LogType log_type) {
+  switch (log_type) {
+    case certificate_transparency::LogType::kUnspecified:
+      return network::mojom::CTLogInfo::LogType::kUnspecified;
+    case certificate_transparency::LogType::kRFC6962:
+      return network::mojom::CTLogInfo::LogType::kRFC6962;
+    case certificate_transparency::LogType::kStaticCTAPI:
+      return network::mojom::CTLogInfo::LogType::kStaticCTAPI;
+  }
+}
+
+std::vector<network::mojom::CTLogInfoPtr> BuildStaticCtLogList() {
+  const std::vector<std::pair<std::string, base::Time>> disqualified_logs =
+      certificate_transparency::GetDisqualifiedLogs();
+  std::vector<network::mojom::CTLogInfoPtr> log_list;
+  for (const auto& ct_log : certificate_transparency::GetKnownLogs()) {
+    auto info = network::mojom::CTLogInfo::New();
+    info->public_key = std::string(ct_log.log_key, ct_log.log_key_length);
+    info->id = crypto::SHA256HashString(info->public_key);
+    info->name = ct_log.log_name;
+    info->log_type = ToMojoCTLogType(ct_log.log_type);
+    info->current_operator = ct_log.current_operator;
+
+    auto it = std::lower_bound(
+        disqualified_logs.begin(), disqualified_logs.end(), info->id,
+        [](const auto& entry, const std::string& id) {
+          return entry.first < id;
+        });
+    if (it != disqualified_logs.end() && it->first == info->id) {
+      info->disqualified_at = it->second;
+    }
+
+    if (ct_log.previous_operators && ct_log.previous_operators_length > 0) {
+      // SAFETY: static table generated in log_list-inc.cc.
+      auto prev_ops = UNSAFE_BUFFERS(base::span(
+          ct_log.previous_operators, ct_log.previous_operators_length));
+      for (const auto& op : prev_ops) {
+        auto entry = network::mojom::PreviousOperatorEntry::New();
+        entry->name = op.name;
+        entry->end_time = op.end_time;
+        info->previous_operators.push_back(std::move(entry));
+      }
+    }
+    log_list.push_back(std::move(info));
+  }
+  return log_list;
+}
+#endif  // BUILDFLAG(IS_CT_SUPPORTED)
+
+}  // namespace
+
+void BrowserClient::OnNetworkServiceCreated(
+    network::mojom::NetworkService* network_service) {
+#if BUILDFLAG(IS_CT_SUPPORTED)
+  content::GetCertVerifierServiceFactory()->UpdateCtLogList(
+      BuildStaticCtLogList(),
+      certificate_transparency::GetLogListTimestamp(), base::DoNothing());
+  network_service->UpdateCtLogList(BuildStaticCtLogList(), base::DoNothing());
+#endif
+}
+
 void BrowserClient::ConfigureNetworkContextParams(
     content::BrowserContext* context,
     bool in_memory,
@@ -129,6 +228,9 @@ void BrowserClient::ConfigureNetworkContextParams(
   // (languages.h).
   network_context_params->accept_language = AcceptLanguageHeader();
   network_context_params->enable_zstd = true;
+#if BUILDFLAG(IS_CT_SUPPORTED)
+  network_context_params->enforce_chrome_ct_policy = true;
+#endif
   if (in_memory) {
     return;
   }
@@ -177,6 +279,15 @@ base::FilePath BrowserClient::GetChildProcessPath(int child_flags) {
   return path;
 }
 
+void BrowserClient::AppendExtraCommandLineSwitches(
+    base::CommandLine* command_line,
+    int child_process_id) {
+  const std::string_view bundle_id = base::apple::BaseBundleID();
+  if (!bundle_id.empty()) {
+    command_line->AppendSwitchASCII(kBaseBundleIdSwitch, bundle_id);
+  }
+}
+
 namespace {
 
 // HTTP sign-in as data: the app asks for a user name and password
@@ -198,8 +309,12 @@ class LoginDelegate : public content::LoginDelegate {
   }
 
   ~LoginDelegate() override {
+    weak_factory_.InvalidateWeakPtrs();
+    callback_.Reset();
     if (request_id_) {
-      GetEngine()->CancelRequest(request_id_);
+      if (Engine* engine = GetEngine()) {
+        engine->CancelRequest(request_id_);
+      }
     }
   }
 
@@ -247,6 +362,60 @@ class LoginDelegate : public content::LoginDelegate {
   base::WeakPtrFactory<LoginDelegate> weak_factory_{this};
 };
 
+// No-op/unavailable stubs for web-exposed Blink & Media Mojo interfaces whose
+// real binders live in //chrome rather than //content. BrowserInterfaceBroker
+// terminates the renderer with RESULT_CODE_KILLED_BAD_MESSAGE (reason 123) if
+// a page requests an unbound interface (e.g. X.com/Discord/Slack calling
+// navigator.setAppBadge(), or navigator.share(), SpeechRecognition.available(),
+// view-source line wrapping).
+template <typename Interface>
+void EmptyFrameBinder(content::RenderFrameHost*,
+                      mojo::PendingReceiver<Interface>) {}
+
+template <typename Interface, typename Impl, typename Context>
+void BindSelfOwned(Context, mojo::PendingReceiver<Interface> receiver) {
+  mojo::MakeSelfOwnedReceiver(std::make_unique<Impl>(), std::move(receiver));
+}
+
+class StubBadgeService : public blink::mojom::BadgeService {
+ public:
+  void SetBadge(blink::mojom::BadgeValuePtr value) override {}
+  void ClearBadge() override {}
+};
+
+class StubPersistentRendererPrefsService
+    : public blink::mojom::PersistentRendererPrefsService {
+ public:
+  void SetViewSourceLineWrapping(bool value) override {}
+};
+
+class StubShareService : public blink::mojom::ShareService {
+ public:
+  void Share(const std::string& title,
+             const std::string& text,
+             const GURL& url,
+             std::vector<blink::mojom::SharedFilePtr> files,
+             ShareCallback callback) override {
+    std::move(callback).Run(blink::mojom::ShareError::CANCELED);
+  }
+};
+
+class StubOnDeviceSpeechRecognition
+    : public media::mojom::OnDeviceSpeechRecognition {
+ public:
+  void Available(const std::vector<std::string>& languages,
+                 media::mojom::SpeechRecognitionQuality quality,
+                 AvailableCallback callback) override {
+    std::move(callback).Run(media::mojom::AvailabilityStatus::kUnavailable);
+  }
+
+  void Install(const std::vector<std::string>& languages,
+               media::mojom::SpeechRecognitionQuality quality,
+               InstallCallback callback) override {
+    std::move(callback).Run(false);
+  }
+};
+
 }  // namespace
 
 std::unique_ptr<content::LoginDelegate> BrowserClient::CreateLoginDelegate(
@@ -261,6 +430,17 @@ std::unique_ptr<content::LoginDelegate> BrowserClient::CreateLoginDelegate(
     bool first_auth_attempt,
     content::GuestPageHolder* guest_page_holder,
     content::LoginDelegate::LoginAuthRequiredCallback auth_required_callback) {
+  // Suppress HTTP auth prompts from cross-origin subresources (Chrome's
+  // anti-phishing rule: embedded images/scripts must not prompt for logins).
+  if (!is_request_for_navigation && !auth_info.is_proxy && web_contents) {
+    const url::Origin main_origin =
+        web_contents->GetPrimaryMainFrame()->GetLastCommittedOrigin();
+    if (main_origin.opaque() ||
+        !main_origin.IsSameOriginWith(auth_info.challenger.GetURL())) {
+      std::move(auth_required_callback).Run(std::nullopt);
+      return nullptr;
+    }
+  }
   return std::make_unique<LoginDelegate>(auth_info, web_contents, url,
                                          std::move(auth_required_callback));
 }
@@ -276,7 +456,9 @@ void BrowserClient::AllowCertificateError(
   // Subresources with bad certificates are refused without asking, as Chrome
   // does; the page itself asks the app (NE_UI_CERTIFICATE_ERROR).
   Tab* tab = web_contents ? Tab::FromWebContents(web_contents) : nullptr;
-  if (!is_primary_main_frame_request || !tab) {
+  if (!is_primary_main_frame_request || !tab ||
+      cert_error == net::ERR_CERT_REVOKED ||
+      (ssl_info.cert_status & net::CERT_STATUS_REVOKED)) {
     std::move(callback).Run(content::CERTIFICATE_REQUEST_RESULT_TYPE_DENY);
     return;
   }
@@ -305,6 +487,11 @@ void BrowserClient::AllowCertificateError(
                     : content::CERTIFICATE_REQUEST_RESULT_TYPE_DENY);
           },
           strict_enforcement, std::move(callback)));
+}
+
+void BrowserClient::CreateThrottlesForNavigation(
+    content::NavigationThrottleRegistry& registry) {
+  InstallDocumentFilter(registry);
 }
 
 void BrowserClient::WillCreateURLLoaderFactory(
@@ -341,6 +528,65 @@ bool BrowserClient::IsDragAllowedByPolicy(
   return false;
 }
 
+bool BrowserClient::HandleExternalProtocol(
+    const GURL& url,
+    base::RepeatingCallback<content::WebContents*()> web_contents_getter,
+    content::FrameTreeNodeId frame_tree_node_id,
+    content::NavigationUIData* navigation_data,
+    bool is_primary_main_frame,
+    bool is_in_fenced_frame_tree,
+    network::mojom::WebSandboxFlags sandbox_flags,
+    ui::PageTransition page_transition,
+    bool has_user_gesture,
+    const std::optional<url::Origin>& initiating_origin,
+    content::RenderFrameHost* initiator_document,
+    const net::IsolationInfo& isolation_info,
+    mojo::PendingRemote<network::mojom::URLLoaderFactory>* out_factory) {
+  return HandleExternalProtocolRequest(
+      url, std::move(web_contents_getter),
+      is_primary_main_frame, is_in_fenced_frame_tree, sandbox_flags,
+      page_transition, has_user_gesture, initiating_origin, initiator_document);
+}
+
+void BrowserClient::RegisterBrowserInterfaceBindersForFrame(
+    content::RenderFrameHost* render_frame_host,
+    mojo::BinderMapWithContext<content::RenderFrameHost*>* map) {
+  map->Add<blink::mojom::BadgeService>(
+      &BindSelfOwned<blink::mojom::BadgeService, StubBadgeService,
+                     content::RenderFrameHost*>);
+  map->Add<blink::mojom::PersistentRendererPrefsService>(
+      &BindSelfOwned<blink::mojom::PersistentRendererPrefsService,
+                     StubPersistentRendererPrefsService,
+                     content::RenderFrameHost*>);
+  map->Add<blink::mojom::ShareService>(
+      &BindSelfOwned<blink::mojom::ShareService, StubShareService,
+                     content::RenderFrameHost*>);
+  map->Add<media::mojom::OnDeviceSpeechRecognition>(
+      &BindSelfOwned<media::mojom::OnDeviceSpeechRecognition,
+                     StubOnDeviceSpeechRecognition,
+                     content::RenderFrameHost*>);
+  map->Add<media::mojom::SpeechRecognitionRecognizerClient>(
+      &EmptyFrameBinder<media::mojom::SpeechRecognitionRecognizerClient>);
+  map->Add<blink::mojom::SubAppsService>(
+      &EmptyFrameBinder<blink::mojom::SubAppsService>);
+  map->Add<blink::mojom::WebPrintingService>(
+      &EmptyFrameBinder<blink::mojom::WebPrintingService>);
+  map->Add<payments::mojom::DigitalGoodsFactory>(
+      &EmptyFrameBinder<payments::mojom::DigitalGoodsFactory>);
+  map->Add<payments::facilitated::mojom::PaymentLinkHandler>(
+      &EmptyFrameBinder<payments::facilitated::mojom::PaymentLinkHandler>);
+}
+
+void BrowserClient::RegisterBrowserInterfaceBindersForServiceWorker(
+    content::BrowserContext* browser_context,
+    const content::ServiceWorkerVersionBaseInfo& service_worker_version_info,
+    mojo::BinderMapWithContext<const content::ServiceWorkerVersionBaseInfo&>*
+        map) {
+  map->Add<blink::mojom::BadgeService>(
+      &BindSelfOwned<blink::mojom::BadgeService, StubBadgeService,
+                     const content::ServiceWorkerVersionBaseInfo&>);
+}
+
 std::vector<std::unique_ptr<blink::URLLoaderThrottle>>
 BrowserClient::CreateURLLoaderThrottles(
     const network::ResourceRequest& request,
@@ -360,6 +606,10 @@ BrowserClient::CreateURLLoaderThrottles(
 
 BrowserContext* BrowserClient::browser_context() {
   return main_parts_ ? main_parts_->browser_context() : nullptr;
+}
+
+network::NetworkQualityTracker* BrowserClient::network_quality_tracker() {
+  return main_parts_ ? main_parts_->network_quality_tracker() : nullptr;
 }
 
 }  // namespace notolibra

@@ -4,6 +4,8 @@ import("//notolibra/build/args/common.gn")
 
 is_official_build = true
 is_component_build = false
+enable_ipc_fuzzer = false
+enable_swiftshader = false
 symbol_level = 1
 chrome_pgo_phase = 0
 concurrent_links = 1

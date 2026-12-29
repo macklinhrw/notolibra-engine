@@ -5,17 +5,27 @@
 // page's context menu and its icon. Each request goes to the app through
 // the UI delegate; the app's answer comes back through ne_ui_respond().
 
+#import <AVFoundation/AVFoundation.h>
+
+#include <algorithm>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include "base/command_line.h"
 #include "base/files/file_path.h"
 #include "base/functional/bind.h"
 #include "base/strings/utf_string_conversions.h"
+#include "base/task/sequenced_task_runner.h"
 #include "content/public/browser/browser_context.h"
 #include "content/public/browser/download_manager.h"
 #include "content/public/browser/download_request_utils.h"
+#include "content/public/browser/media_capture_devices.h"
 #include "content/public/browser/navigation_controller.h"
+#include "content/public/browser/permission_controller.h"
+#include "content/public/browser/permission_descriptor_util.h"
+#include "content/public/browser/permission_request_description.h"
 #include "components/input/native_web_keyboard_event.h"
 #include "content/public/browser/keyboard_event_processing_result.h"
 #include "content/public/browser/render_frame_host.h"
@@ -23,12 +33,16 @@
 #include "content/public/browser/render_widget_host.h"
 #include "content/public/browser/web_contents.h"
 #include "components/download/public/common/download_url_parameters.h"
+#include "media/audio/audio_device_description.h"
+#include "media/base/media_switches.h"
 #include "net/traffic_annotation/network_traffic_annotation.h"
 #include "notolibra/engine/engine.h"
 #include "notolibra/engine/tab.h"
 #include "third_party/blink/public/common/context_menu_data/edit_flags.h"
+#include "third_party/blink/public/common/permissions/permission_utils.h"
 #include "third_party/blink/public/mojom/context_menu/context_menu.mojom.h"
 #include "third_party/blink/public/mojom/frame/fullscreen.mojom.h"
+#include "third_party/blink/public/mojom/mediastream/media_stream.mojom.h"
 #include "ui/events/keycodes/keyboard_codes.h"
 #include "third_party/skia/include/core/SkBitmap.h"
 #include "ui/base/clipboard/scoped_clipboard_writer.h"
@@ -40,6 +54,64 @@ namespace {
 
 std::string ToString(ne_string_view view) {
   return view.data ? std::string(view.data, view.length) : std::string();
+}
+
+bool UsingFakeMediaDevices() {
+  return base::CommandLine::ForCurrentProcess()->HasSwitch(
+      switches::kUseFakeDeviceForMediaStream);
+}
+
+void RequestSystemMediaAccess(AVMediaType media_type,
+                              base::OnceCallback<void(bool)> callback) {
+  __block base::OnceCallback<void(bool)> block_callback = std::move(callback);
+  __block scoped_refptr<base::SequencedTaskRunner> task_runner =
+      base::SequencedTaskRunner::GetCurrentDefault();
+  [AVCaptureDevice requestAccessForMediaType:media_type
+                           completionHandler:^(BOOL granted) {
+                             task_runner->PostTask(
+                                 FROM_HERE,
+                                 base::BindOnce(std::move(block_callback),
+                                                granted == YES));
+                           }];
+}
+
+std::optional<blink::MediaStreamDevice> SelectCaptureDevice(
+    blink::mojom::MediaStreamType type,
+    const blink::MediaStreamDevices& devices,
+    const std::vector<std::string>& requested_ids,
+    blink::MediaStreamRequestType request_type) {
+  if (!requested_ids.empty()) {
+    for (const std::string& id : requested_ids) {
+      if (id.empty()) {
+        continue;
+      }
+      for (const blink::MediaStreamDevice& device : devices) {
+        if (device.id == id) {
+          return device;
+        }
+      }
+    }
+    if (std::ranges::any_of(requested_ids,
+                            [](const std::string& id) { return !id.empty(); })) {
+      return std::nullopt;
+    }
+  }
+  if (!devices.empty()) {
+    return devices.front();
+  }
+  if (request_type == blink::MEDIA_DEVICE_ACCESS &&
+      type == blink::mojom::MediaStreamType::DEVICE_AUDIO_CAPTURE) {
+    return blink::MediaStreamDevice(
+        type, media::AudioDeviceDescription::kDefaultDeviceId, "");
+  }
+  return std::nullopt;
+}
+
+bool IsMediaFrameStillValid(const content::MediaStreamRequest& request) {
+  content::RenderFrameHost* rfh = content::RenderFrameHost::FromID(
+      request.render_process_id, request.render_frame_id);
+  return rfh && rfh->IsActive() && !rfh->IsNestedWithinFencedFrame() &&
+         rfh->GetLastCommittedOrigin() == request.url_origin;
 }
 
 constexpr net::NetworkTrafficAnnotationTag kContextMenuDownload =
@@ -90,18 +162,31 @@ void Tab::RunFileChooser(content::RenderFrameHost* render_frame_host,
       base::BindOnce(
           [](scoped_refptr<content::FileSelectListener> listener, Mode mode,
              const ne_ui_response* response) {
-            if (!response || !response->accept || response->path_count == 0) {
+            if (!response || !response->accept || response->path_count == 0 ||
+                !response->paths) {
+              listener->FileSelectionCanceled();
+              return;
+            }
+            if ((mode == Mode::kOpen || mode == Mode::kSave) &&
+                response->path_count != 1) {
               listener->FileSelectionCanceled();
               return;
             }
             std::vector<blink::mojom::FileChooserFileInfoPtr> files;
-            // SAFETY: the response carries path_count paths.
+            // SAFETY: the response carries path_count paths and paths != null.
             auto paths = UNSAFE_BUFFERS(
                 base::span(response->paths, response->path_count));
             for (const ne_string_view& path : paths) {
+              std::string path_str = ToString(path);
+              if (path_str.empty() ||
+                  path_str.find('\0') != std::string::npos) {
+                listener->FileSelectionCanceled();
+                return;
+              }
               files.push_back(blink::mojom::FileChooserFileInfo::NewNativeFile(
-                  blink::mojom::NativeFileInfo::New(base::FilePath(ToString(path)),
-                                                    std::u16string(), std::vector<std::u16string>())));
+                  blink::mojom::NativeFileInfo::New(
+                      base::FilePath(path_str), std::u16string(),
+                      std::vector<std::u16string>())));
             }
             base::FilePath base_dir;
             if (mode == Mode::kUploadFolder && !paths.empty()) {
@@ -110,6 +195,313 @@ void Tab::RunFileChooser(content::RenderFrameHost* render_frame_host,
             listener->FileSelected(std::move(files), base_dir, mode);
           },
           std::move(listener), mode));
+}
+
+void Tab::RequestMediaAccessPermission(
+    content::WebContents* web_contents,
+    const content::MediaStreamRequest& request,
+    content::MediaResponseCallback callback) {
+  const bool want_audio =
+      request.audio_type == blink::mojom::MediaStreamType::DEVICE_AUDIO_CAPTURE;
+  const bool want_video =
+      request.video_type == blink::mojom::MediaStreamType::DEVICE_VIDEO_CAPTURE;
+  if ((request.audio_type != blink::mojom::MediaStreamType::NO_SERVICE &&
+       !want_audio) ||
+      (request.video_type != blink::mojom::MediaStreamType::NO_SERVICE &&
+       !want_video) ||
+      (!want_audio && !want_video)) {
+    std::move(callback).Run(
+        blink::mojom::StreamDevicesSet(),
+        blink::mojom::MediaStreamRequestResult::NOT_SUPPORTED, nullptr);
+    return;
+  }
+
+  content::RenderFrameHost* render_frame_host =
+      content::RenderFrameHost::FromID(request.render_process_id,
+                                       request.render_frame_id);
+  if (!render_frame_host || !render_frame_host->IsActive() ||
+      render_frame_host->IsNestedWithinFencedFrame()) {
+    std::move(callback).Run(
+        blink::mojom::StreamDevicesSet(),
+        blink::mojom::MediaStreamRequestResult::INVALID_STATE, nullptr);
+    return;
+  }
+  if (request.url_origin != render_frame_host->GetLastCommittedOrigin()) {
+    std::move(callback).Run(
+        blink::mojom::StreamDevicesSet(),
+        blink::mojom::MediaStreamRequestResult::INVALID_SECURITY_ORIGIN,
+        nullptr);
+    return;
+  }
+
+  content::PermissionController* controller =
+      web_contents_->GetBrowserContext()->GetPermissionController();
+  if (!controller) {
+    std::move(callback).Run(
+        blink::mojom::StreamDevicesSet(),
+        blink::mojom::MediaStreamRequestResult::PERMISSION_DENIED, nullptr);
+    return;
+  }
+
+  std::vector<blink::PermissionType> requested_types;
+  if (want_audio) {
+    requested_types.push_back(blink::PermissionType::AUDIO_CAPTURE);
+  }
+  if (want_video) {
+    requested_types.push_back(blink::PermissionType::VIDEO_CAPTURE);
+  }
+
+  std::vector<blink::mojom::PermissionDescriptorPtr> to_request;
+  for (blink::PermissionType type : requested_types) {
+    auto descriptor = content::PermissionDescriptorUtil::
+        CreatePermissionDescriptorForPermissionType(type);
+    content::PermissionStatus status =
+        controller->GetPermissionStatusForCurrentDocument(descriptor,
+                                                          render_frame_host);
+    if (status == content::PermissionStatus::DENIED) {
+      std::move(callback).Run(
+          blink::mojom::StreamDevicesSet(),
+          blink::mojom::MediaStreamRequestResult::PERMISSION_DENIED, nullptr);
+      return;
+    }
+    if (status != content::PermissionStatus::GRANTED) {
+      to_request.push_back(std::move(descriptor));
+    }
+  }
+
+  if (to_request.empty()) {
+    CompleteMediaAccessRequest(request, std::move(callback),
+                               /*audio_os_checked=*/false,
+                               /*video_os_checked=*/false);
+    return;
+  }
+
+  controller->RequestPermissionsFromCurrentDocument(
+      render_frame_host,
+      content::PermissionRequestDescription(std::move(to_request),
+                                            request.user_gesture),
+      base::BindOnce(&Tab::OnMediaPermissionsResult, weak_factory_.GetWeakPtr(),
+                     request, std::move(callback)));
+}
+
+void Tab::OnMediaPermissionsResult(
+    const content::MediaStreamRequest& request,
+    content::MediaResponseCallback callback,
+    const std::vector<content::PermissionResult>& results) {
+  if (!IsMediaFrameStillValid(request)) {
+    std::move(callback).Run(
+        blink::mojom::StreamDevicesSet(),
+        blink::mojom::MediaStreamRequestResult::INVALID_SECURITY_ORIGIN,
+        nullptr);
+    return;
+  }
+  for (const content::PermissionResult& result : results) {
+    if (result.status != content::PermissionStatus::GRANTED) {
+      std::move(callback).Run(
+          blink::mojom::StreamDevicesSet(),
+          blink::mojom::MediaStreamRequestResult::PERMISSION_DENIED, nullptr);
+      return;
+    }
+  }
+  CompleteMediaAccessRequest(request, std::move(callback),
+                             /*audio_os_checked=*/false,
+                             /*video_os_checked=*/false);
+}
+
+void Tab::CompleteMediaAccessRequest(const content::MediaStreamRequest& request,
+                                     content::MediaResponseCallback callback,
+                                     bool audio_os_checked,
+                                     bool video_os_checked) {
+  if (!IsMediaFrameStillValid(request)) {
+    std::move(callback).Run(
+        blink::mojom::StreamDevicesSet(),
+        blink::mojom::MediaStreamRequestResult::INVALID_SECURITY_ORIGIN,
+        nullptr);
+    return;
+  }
+  const bool want_audio =
+      request.audio_type == blink::mojom::MediaStreamType::DEVICE_AUDIO_CAPTURE;
+  const bool want_video =
+      request.video_type == blink::mojom::MediaStreamType::DEVICE_VIDEO_CAPTURE;
+
+  if (!UsingFakeMediaDevices()) {
+    if (want_audio && !audio_os_checked) {
+      AVAuthorizationStatus status =
+          [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio];
+      if (status == AVAuthorizationStatusNotDetermined) {
+        RequestSystemMediaAccess(
+            AVMediaTypeAudio,
+            base::BindOnce(
+                [](base::WeakPtr<Tab> self,
+                   content::MediaStreamRequest request,
+                   content::MediaResponseCallback callback, bool video_checked,
+                   bool granted) {
+                  if (!self) {
+                    std::move(callback).Run(
+                        blink::mojom::StreamDevicesSet(),
+                        blink::mojom::MediaStreamRequestResult::
+                            FAILED_DUE_TO_SHUTDOWN_OTHER,
+                        nullptr);
+                    return;
+                  }
+                  if (!granted) {
+                    std::move(callback).Run(
+                        blink::mojom::StreamDevicesSet(),
+                        blink::mojom::MediaStreamRequestResult::
+                            PERMISSION_DENIED_BY_SYSTEM,
+                        nullptr);
+                    return;
+                  }
+                  self->CompleteMediaAccessRequest(request, std::move(callback),
+                                                   /*audio_os_checked=*/true,
+                                                   video_checked);
+                },
+                weak_factory_.GetWeakPtr(), request, std::move(callback),
+                video_os_checked));
+        return;
+      }
+      if (status != AVAuthorizationStatusAuthorized) {
+        std::move(callback).Run(
+            blink::mojom::StreamDevicesSet(),
+            blink::mojom::MediaStreamRequestResult::PERMISSION_DENIED_BY_SYSTEM,
+            nullptr);
+        return;
+      }
+      audio_os_checked = true;
+    }
+
+    if (want_video && !video_os_checked) {
+      AVAuthorizationStatus status =
+          [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeVideo];
+      if (status == AVAuthorizationStatusNotDetermined) {
+        RequestSystemMediaAccess(
+            AVMediaTypeVideo,
+            base::BindOnce(
+                [](base::WeakPtr<Tab> self,
+                   content::MediaStreamRequest request,
+                   content::MediaResponseCallback callback, bool audio_checked,
+                   bool granted) {
+                  if (!self) {
+                    std::move(callback).Run(
+                        blink::mojom::StreamDevicesSet(),
+                        blink::mojom::MediaStreamRequestResult::
+                            FAILED_DUE_TO_SHUTDOWN_OTHER,
+                        nullptr);
+                    return;
+                  }
+                  if (!granted) {
+                    std::move(callback).Run(
+                        blink::mojom::StreamDevicesSet(),
+                        blink::mojom::MediaStreamRequestResult::
+                            PERMISSION_DENIED_BY_SYSTEM,
+                        nullptr);
+                    return;
+                  }
+                  self->CompleteMediaAccessRequest(request, std::move(callback),
+                                                   audio_checked,
+                                                   /*video_os_checked=*/true);
+                },
+                weak_factory_.GetWeakPtr(), request, std::move(callback),
+                audio_os_checked));
+        return;
+      }
+      if (status != AVAuthorizationStatusAuthorized) {
+        std::move(callback).Run(
+            blink::mojom::StreamDevicesSet(),
+            blink::mojom::MediaStreamRequestResult::PERMISSION_DENIED_BY_SYSTEM,
+            nullptr);
+        return;
+      }
+      video_os_checked = true;
+    }
+  }
+
+  blink::mojom::StreamDevicesPtr devices = blink::mojom::StreamDevices::New();
+  if (want_audio) {
+    const blink::MediaStreamDevices& audio_devices =
+        content::MediaCaptureDevices::GetInstance()->GetAudioCaptureDevices();
+    devices->audio_device = SelectCaptureDevice(
+        request.audio_type, audio_devices, request.requested_audio_device_ids,
+        request.request_type);
+  }
+  if (want_video) {
+    const blink::MediaStreamDevices& video_devices =
+        content::MediaCaptureDevices::GetInstance()->GetVideoCaptureDevices();
+    devices->video_device = SelectCaptureDevice(
+        request.video_type, video_devices, request.requested_video_device_ids,
+        request.request_type);
+  }
+
+  if ((want_audio && !devices->audio_device.has_value()) ||
+      (want_video && !devices->video_device.has_value())) {
+    std::move(callback).Run(
+        blink::mojom::StreamDevicesSet(),
+        blink::mojom::MediaStreamRequestResult::NO_HARDWARE, nullptr);
+    return;
+  }
+
+  blink::mojom::StreamDevicesSet stream_devices_set;
+  stream_devices_set.stream_devices.push_back(std::move(devices));
+  std::move(callback).Run(stream_devices_set,
+                          blink::mojom::MediaStreamRequestResult::OK, nullptr);
+}
+
+bool Tab::CheckMediaAccessPermission(
+    content::RenderFrameHost* render_frame_host,
+    const url::Origin& security_origin,
+    blink::mojom::MediaStreamType type) {
+  if (!render_frame_host || !render_frame_host->IsActive() ||
+      security_origin != render_frame_host->GetLastCommittedOrigin()) {
+    return false;
+  }
+  blink::PermissionType permission;
+  AVMediaType av_type = nullptr;
+  switch (type) {
+    case blink::mojom::MediaStreamType::DEVICE_AUDIO_CAPTURE:
+      permission = blink::PermissionType::AUDIO_CAPTURE;
+      av_type = AVMediaTypeAudio;
+      break;
+    case blink::mojom::MediaStreamType::DEVICE_VIDEO_CAPTURE:
+      permission = blink::PermissionType::VIDEO_CAPTURE;
+      av_type = AVMediaTypeVideo;
+      break;
+    default:
+      return false;
+  }
+  if (!UsingFakeMediaDevices() && av_type &&
+      [AVCaptureDevice authorizationStatusForMediaType:av_type] !=
+          AVAuthorizationStatusAuthorized) {
+    return false;
+  }
+  content::PermissionController* controller =
+      web_contents_->GetBrowserContext()->GetPermissionController();
+  if (!controller) {
+    return false;
+  }
+  return controller->GetPermissionStatusForCurrentDocument(
+             content::PermissionDescriptorUtil::
+                 CreatePermissionDescriptorForPermissionType(permission),
+             render_frame_host) == blink::mojom::PermissionStatus::GRANTED;
+}
+
+void Tab::RequestKeyboardLock(content::WebContents* web_contents,
+                              bool esc_key_locked) {
+  content::RenderFrameHost* main_frame =
+      web_contents ? web_contents->GetPrimaryMainFrame() : nullptr;
+  content::PermissionController* controller =
+      web_contents && web_contents->GetBrowserContext()
+          ? web_contents->GetBrowserContext()->GetPermissionController()
+          : nullptr;
+  const bool allowed =
+      main_frame && main_frame->IsActive() && controller &&
+      controller->GetPermissionStatusForCurrentDocument(
+          content::PermissionDescriptorUtil::
+              CreatePermissionDescriptorForPermissionType(
+                  blink::PermissionType::KEYBOARD_LOCK),
+          main_frame) == blink::mojom::PermissionStatus::GRANTED;
+  if (web_contents) {
+    web_contents->GotResponseToKeyboardLockRequest(allowed);
+  }
 }
 
 void Tab::EnterFullscreenModeForTab(

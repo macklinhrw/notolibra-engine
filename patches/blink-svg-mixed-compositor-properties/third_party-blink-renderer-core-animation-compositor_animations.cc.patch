@@ -9,7 +9,7 @@ keeps that and drops the DCHECK. Upstream main has the same DCHECK
 (checked 2026-10-22). test/engine/smoke.mm: svg-mixed-compositor-properties.
 
 diff --git a/third_party/blink/renderer/core/animation/compositor_animations.cc b/third_party/blink/renderer/core/animation/compositor_animations.cc
-index 7a3d5849bf..a16d7d28df 100644
+index 28cff618fd..7be48879d4 100644
 --- a/third_party/blink/renderer/core/animation/compositor_animations.cc
 +++ b/third_party/blink/renderer/core/animation/compositor_animations.cc
 @@ -532,7 +532,6 @@ bool CompositorAnimations::CompositorPropertyAnimationsHaveNoEffect(

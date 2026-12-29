@@ -98,6 +98,7 @@ class PdfSaver : public network::mojom::URLLoaderClient,
   class File;
 
   void OnClientGone();
+  void OnChunkWritten(size_t chunk_bytes);
   // Finishes once the body is drained and the loader reported completion.
   void MaybeFinish();
   void Finish(int32_t state);
@@ -107,6 +108,7 @@ class PdfSaver : public network::mojom::URLLoaderClient,
   const GURL url_;
   const base::FilePath path_;
   int64_t received_ = 0;
+  int64_t in_flight_bytes_ = 0;
   int64_t total_;
   int32_t state_ = NE_DOWNLOAD_IN_PROGRESS;
   bool body_done_ = false;

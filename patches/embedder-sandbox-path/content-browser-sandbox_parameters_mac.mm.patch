@@ -6,20 +6,28 @@ resources and libraries. Unchanged when the framework is inside the main
 bundle (Chrome, content_shell, the app bundle). No upstream bug.
 
 diff --git a/content/browser/sandbox_parameters_mac.mm b/content/browser/sandbox_parameters_mac.mm
-index 751ac84024..401ebb5b3a 100644
+index ec31dcb737..4fe653aef2 100644
 --- a/content/browser/sandbox_parameters_mac.mm
 +++ b/content/browser/sandbox_parameters_mac.mm
-@@ -119,8 +119,16 @@ void SetupCommonSandboxParameters(
+@@ -123,8 +123,24 @@ void SetupCommonSandboxParameters(
    CHECK(serializer->SetBooleanParameter(
        sandbox::policy::kParamDisableSandboxDenialLogging, !enable_logging));
  
 +  // Notolibra: an embedder's framework can live outside the host app's
-+  // bundle (a downloaded component, or a development build); its folder is
-+  // then what child processes read (helpers, resources, libraries).
++  // bundle (a downloaded component, or a development build). In component
++  // builds, child processes read the framework via BUNDLE_PATH and sibling
++  // component dylibs via COMPONENT_PATH (never ".."). In official non-component
++  // builds, BUNDLE_PATH is confined strictly to the framework bundle itself.
 +  base::FilePath sandbox_bundle = base::apple::MainBundlePath();
 +  const base::FilePath framework = base::apple::FrameworkBundlePath();
-+  if (!framework.empty() && !sandbox_bundle.IsParent(framework)) {
++  const bool external_framework =
++      !framework.empty() && !sandbox_bundle.IsParent(framework);
++  if (external_framework) {
++#if defined(COMPONENT_BUILD) || defined(OFFICIAL_BUILD)
++    sandbox_bundle = framework;
++#else
 +    sandbox_bundle = framework.DirName();
++#endif
 +  }
    std::string bundle_path =
 -      sandbox::policy::GetCanonicalPath(base::apple::MainBundlePath()).value();
@@ -27,12 +35,19 @@ index 751ac84024..401ebb5b3a 100644
    CHECK(
        serializer->SetParameter(sandbox::policy::kParamBundlePath, bundle_path));
  
-@@ -141,7 +149,7 @@ void SetupCommonSandboxParameters(
+@@ -143,9 +159,12 @@ void SetupCommonSandboxParameters(
+                                  logging_path));
+ 
  #if defined(COMPONENT_BUILD)
-   // For component builds, allow access to one directory level higher, where
-   // the dylibs live.
+-  // For component builds, allow access to one directory level higher, where
+-  // the dylibs live.
 -  base::FilePath component_path = base::apple::MainBundlePath().Append("..");
-+  base::FilePath component_path = sandbox_bundle.Append("..");
++  // For component builds, allow access to the directory where component dylibs
++  // live. When the framework lives outside the main bundle, that directory is
++  // framework.DirName() itself (never Append("..")).
++  base::FilePath component_path =
++      external_framework ? framework.DirName()
++                         : base::apple::MainBundlePath().Append("..");
    std::string component_path_canonical =
        sandbox::policy::GetCanonicalPath(component_path).value();
    CHECK(serializer->SetParameter(sandbox::policy::kParamComponentPath,

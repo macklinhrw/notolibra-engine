@@ -66,7 +66,12 @@ int main(int argc, const char** argv) {
     abort();
   }
   char framework_path[4096];
-  snprintf(framework_path, sizeof(framework_path), "%s/../../../../NotolibraEngine", parent_dir);
+  int written = snprintf(framework_path, sizeof(framework_path),
+                         "%s/../../../../NotolibraEngine", parent_dir);
+  if (written < 0 || static_cast<size_t>(written) >= sizeof(framework_path)) {
+    fprintf(stderr, "framework_path truncated\n");
+    abort();
+  }
   void* library = dlopen(framework_path, RTLD_LAZY | RTLD_LOCAL | RTLD_FIRST);
   if (!library) {
     fprintf(stderr, "dlopen %s: %s\n", framework_path, dlerror());

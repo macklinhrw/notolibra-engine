@@ -15,7 +15,9 @@
 #include "content/public/browser/web_contents.h"
 #include "net/base/filename_util.h"
 #include "notolibra/engine/engine.h"
+#include "notolibra/engine/quarantine_mac.h"
 #include "notolibra/engine/tab.h"
+#include "notolibra/engine/request_filter.h"
 
 namespace notolibra {
 
@@ -56,12 +58,21 @@ void DownloadDelegate::Shutdown() {
 }
 
 void DownloadDelegate::GetNextId(content::DownloadIdCallback callback) {
-  std::move(callback).Run(next_id_++);
+  // The app cancels by ID across all profiles. Allocate on the UI thread
+  // from a single counter so simultaneous downloads cannot alias.
+  static uint32_t next_id = download::DownloadItem::kInvalidId + 1;
+  std::move(callback).Run(next_id++);
 }
 
 bool DownloadDelegate::DetermineDownloadTarget(
     download::DownloadItem* item,
     download::DownloadTargetCallback* callback) {
+  for (const auto& url : item->GetUrlChain()) {
+    if (BlockDocument(url)) {
+      std::move(*callback).Run(download::DownloadTargetInfo());
+      return true;
+    }
+  }
   if (!item->GetForcedFilePath().empty()) {
     download::DownloadTargetInfo info;
     info.target_path = item->GetForcedFilePath();
@@ -99,8 +110,13 @@ bool DownloadDelegate::DetermineDownloadTarget(
              download::DownloadTargetCallback callback,
              const ne_ui_response* response) {
             base::FilePath target;
-            if (response && response->accept && response->path_count > 0) {
-              target = base::FilePath(ToString(response->paths[0]));
+            if (response && response->accept && response->path_count > 0 &&
+                response->paths != nullptr) {
+              std::string raw_path = ToString(response->paths[0]);
+              if (!raw_path.empty() &&
+                  raw_path.find('\0') == std::string::npos) {
+                target = base::FilePath(raw_path);
+              }
             }
             if (self) {
               self->Answered(id, std::move(callback), target);
@@ -135,6 +151,11 @@ bool DownloadDelegate::ShouldOpenDownload(
     content::DownloadOpenDelayedCallback callback) {
   // Nothing opens downloads by itself; the app decides.
   return true;
+}
+
+download::QuarantineConnectionCallback
+DownloadDelegate::GetQuarantineConnectionCallback() {
+  return base::BindRepeating(&ConnectToQuarantineService);
 }
 
 void DownloadDelegate::Cancel(uint32_t id) {
